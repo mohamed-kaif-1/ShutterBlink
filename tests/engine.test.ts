@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   ARENA_REF_WIDTH_PX,
   BLITZ_ROUND_DURATION_MS,
+  BLITZ_WIN_TARGET,
+  BO5_WIN_TARGET,
   DECOY_DURATION_MS,
   FIXED_DT_MS,
   GAP_END_X,
@@ -15,6 +17,7 @@ import {
   KILLCAM_PRE_FRAMES,
   MATCH_POINT_DURATION_MS,
   REPLAY_BUFFER_CAPACITY,
+  ROLE_SWAP_BANNER_MS,
   ROUND_DURATION_MS,
   RUNNER_CORE_HALF_WIDTH,
   SCRAMBLE_DURATION_MS,
@@ -23,7 +26,13 @@ import {
 } from '../src/engine/constants';
 import { createPrng, randomRange } from '../src/engine/prng';
 import { createReplayBuffer } from '../src/engine/replayBuffer';
-import { createRoundState, EMPTY_INPUT, stepRound } from '../src/engine/simulation';
+import {
+  advanceMatchRound,
+  createMatchState,
+  createRoundState,
+  EMPTY_INPUT,
+  stepRound,
+} from '../src/engine/simulation';
 import type { InputFrame, ReplayFrame, RoundState } from '../src/engine/types';
 
 function makeInput(overrides: Partial<InputFrame> = {}): InputFrame {
@@ -580,5 +589,233 @@ describe('ReplayBuffer (90-frame circular killcam buffer)', () => {
     expect(buffer.getCount()).toBe(0);
     expect(buffer.getAllFrames()).toEqual([]);
     expect(buffer.extractKillcamSlice()).toEqual([]);
+  });
+});
+
+describe('Match flow, role swapping, stats, and Match Point (Bo5 & Blitz)', () => {
+  it('initializes standard Bo5 match state correctly', () => {
+    const match = createMatchState({ mode: '2P_DUEL', blitz: false, seed: 42 });
+
+    expect(match.roundNumber).toBe(1);
+    expect(match.winTarget).toBe(BO5_WIN_TARGET);
+    expect(match.winTarget).toBe(3);
+    expect(match.p1Role).toBe('ANCHOR');
+    expect(match.p2Role).toBe('RUNNER');
+    expect(match.isMatchPoint).toBe(false);
+    expect(match.winnerPlayer).toBeNull();
+    expect(match.round.durationMs).toBe(ROUND_DURATION_MS);
+    expect(match.round.timeRemainingMs).toBe(8000);
+  });
+
+  it('swaps P1 and P2 roles automatically each round and enters SWAP_BANNER for 1400ms', () => {
+    let match = createMatchState({ mode: '2P_DUEL', blitz: false, seed: 42 });
+
+    // Round 1 finishes (Anchor P1 wins by timeout)
+    match = {
+      ...match,
+      round: stepRound(match.round, EMPTY_INPUT, match.round.durationMs),
+    };
+    match = advanceMatchRound(match);
+
+    expect(match.roundNumber).toBe(2);
+    expect(match.p1Role).toBe('RUNNER');
+    expect(match.p2Role).toBe('ANCHOR');
+    expect(match.phase).toBe('SWAP_BANNER');
+    expect(match.phaseTimerMs).toBe(ROLE_SWAP_BANNER_MS);
+    expect(match.phaseTimerMs).toBe(1400);
+
+    // Round 2 finishes (Runner P1 wins by jiggle bait) -> swaps back for Round 3
+    match = {
+      ...match,
+      phase: 'ACTIVE',
+      round: stepRound(match.round, makeInput({ jiggle: true, fire: true }), JIGGLE_PEAK_MS),
+    };
+    match = advanceMatchRound(match);
+
+    expect(match.roundNumber).toBe(3);
+    expect(match.p1Role).toBe('ANCHOR');
+    expect(match.p2Role).toBe('RUNNER');
+    expect(match.phase).toBe('SWAP_BANNER');
+    expect(match.phaseTimerMs).toBe(ROLE_SWAP_BANNER_MS);
+  });
+
+  it('tracks cleanHits and minimum fastestReactionMs for the Anchor player across hits', () => {
+    let match = createMatchState({ mode: '2P_DUEL', blitz: false, seed: 42 });
+
+    // Round 1: P1 is ANCHOR, hits at 190ms
+    match = {
+      ...match,
+      round: stepRound(match.round, makeInput({ swing: true, fire: true }), 190),
+    };
+    match = advanceMatchRound(match);
+    expect(match.stats.P1.cleanHits).toBe(1);
+    expect(match.stats.P1.fastestReactionMs).toBe(190);
+    expect(match.stats.P1.roundsWon).toBe(1);
+
+    // Round 2: P2 is ANCHOR, loses to Runner P1 jiggle bait
+    match = {
+      ...match,
+      phase: 'ACTIVE',
+      round: stepRound(match.round, makeInput({ jiggle: true, fire: true }), JIGGLE_PEAK_MS),
+    };
+    match = advanceMatchRound(match);
+    expect(match.stats.P2.cleanHits).toBe(0);
+    expect(match.stats.P2.fastestReactionMs).toBeNull();
+
+    // Round 3: P1 is ANCHOR again, hits faster at 135ms -> fastestReactionMs updates to 135
+    match = {
+      ...match,
+      phase: 'ACTIVE',
+      round: stepRound(match.round, makeInput({ swing: true, fire: true }), 135),
+    };
+    match = advanceMatchRound(match);
+    expect(match.stats.P1.cleanHits).toBe(2);
+    expect(match.stats.P1.fastestReactionMs).toBe(135);
+    expect(match.phase).toBe('MATCH_OVER');
+  });
+
+  it('tracks baitsLanded, currentBaitStreak, and preserves maxBaitStreak on Runner loss', () => {
+    let match = createMatchState({ mode: '2P_DUEL', blitz: false, seed: 42 });
+
+    // Round 1: P2 (RUNNER) wins via BAITED_JIGGLE -> P2 streak = 1
+    match = {
+      ...match,
+      round: stepRound(match.round, makeInput({ jiggle: true, fire: true }), JIGGLE_PEAK_MS),
+    };
+    match = advanceMatchRound(match);
+    expect(match.stats.P2.baitsLanded).toBe(1);
+    expect(match.stats.P2.currentBaitStreak).toBe(1);
+    expect(match.stats.P2.maxBaitStreak).toBe(1);
+
+    // Round 2: P1 (RUNNER) wins via BAITED_DECOY -> P1 streak = 1
+    match = {
+      ...match,
+      phase: 'ACTIVE',
+      round: stepRound(match.round, makeInput({ decoy: true, fire: true }), 105),
+    };
+    match = advanceMatchRound(match);
+    expect(match.stats.P1.baitsLanded).toBe(1);
+    expect(match.stats.P1.currentBaitStreak).toBe(1);
+    expect(match.stats.P1.maxBaitStreak).toBe(1);
+
+    // Round 3: P2 (RUNNER) wins via BAITED_DECOY -> P2 streak = 2, max = 2
+    match = {
+      ...match,
+      phase: 'ACTIVE',
+      round: stepRound(match.round, makeInput({ decoy: true, fire: true }), 105),
+    };
+    match = advanceMatchRound(match);
+    expect(match.stats.P2.baitsLanded).toBe(2);
+    expect(match.stats.P2.currentBaitStreak).toBe(2);
+    expect(match.stats.P2.maxBaitStreak).toBe(2);
+
+    // Round 4: P1 (RUNNER) wins by CROSSED -> score is 2-2 (Sudden Death)
+    match = {
+      ...match,
+      phase: 'ACTIVE',
+      round: stepRound(match.round, makeInput({ swing: true }), SWING_DURATION_MS),
+    };
+    match = advanceMatchRound(match);
+    expect(match.stats.P1.roundsWon).toBe(2);
+    expect(match.stats.P2.roundsWon).toBe(2);
+    expect(match.stats.P1.currentBaitStreak).toBe(1);
+
+    // Round 5 (2-2): P2 (RUNNER) loses by HIT -> P2 currentBaitStreak resets to 0, maxBaitStreak stays 2
+    match = {
+      ...match,
+      phase: 'ACTIVE',
+      round: stepRound(match.round, makeInput({ swing: true, fire: true }), 160),
+    };
+    match = advanceMatchRound(match);
+    expect(match.stats.P2.baitsLanded).toBe(2);
+    expect(match.stats.P2.currentBaitStreak).toBe(0);
+    expect(match.stats.P2.maxBaitStreak).toBe(2);
+    expect(match.winnerPlayer).toBe('P1');
+  });
+
+  it('activates Match Point sudden death with 6500ms clock at 2-2 in Bo5', () => {
+    let match = createMatchState({ mode: '2P_DUEL', blitz: false, seed: 42 });
+
+    // R1: P1 (ANCHOR) wins (1-0)
+    match = { ...match, round: stepRound(match.round, EMPTY_INPUT, match.round.durationMs) };
+    match = advanceMatchRound(match);
+    expect(match.isMatchPoint).toBe(false);
+
+    // R2: P2 (ANCHOR) wins (1-1)
+    match = { ...match, phase: 'ACTIVE', round: stepRound(match.round, EMPTY_INPUT, match.round.durationMs) };
+    match = advanceMatchRound(match);
+    expect(match.isMatchPoint).toBe(false);
+
+    // R3: P1 (ANCHOR) wins (2-1)
+    match = { ...match, phase: 'ACTIVE', round: stepRound(match.round, EMPTY_INPUT, match.round.durationMs) };
+    match = advanceMatchRound(match);
+    expect(match.isMatchPoint).toBe(false);
+
+    // R4: P2 (ANCHOR) wins (2-2) -> sudden death Match Point!
+    match = { ...match, phase: 'ACTIVE', round: stepRound(match.round, EMPTY_INPUT, match.round.durationMs) };
+    match = advanceMatchRound(match);
+
+    expect(match.stats.P1.roundsWon).toBe(2);
+    expect(match.stats.P2.roundsWon).toBe(2);
+    expect(match.roundNumber).toBe(5);
+    expect(match.isMatchPoint).toBe(true);
+    expect(match.round.durationMs).toBe(MATCH_POINT_DURATION_MS);
+    expect(match.round.timeRemainingMs).toBe(6500);
+  });
+
+  it('supports Blitz mode (winTarget = 2, 6000ms clock) and sets Match Point at 1-1', () => {
+    let match = createMatchState({ mode: '2P_DUEL', blitz: true, seed: 42 });
+    expect(match.winTarget).toBe(BLITZ_WIN_TARGET);
+    expect(match.winTarget).toBe(2);
+    expect(match.round.durationMs).toBe(BLITZ_ROUND_DURATION_MS);
+    expect(match.round.timeRemainingMs).toBe(6000);
+
+    // R1: P1 (ANCHOR) wins (1-0)
+    match = { ...match, round: stepRound(match.round, EMPTY_INPUT, match.round.durationMs) };
+    match = advanceMatchRound(match);
+    expect(match.isMatchPoint).toBe(false);
+    expect(match.round.durationMs).toBe(6000);
+
+    // R2: P2 (ANCHOR) wins (1-1) -> Blitz Match Point with 6000ms duration
+    match = { ...match, phase: 'ACTIVE', round: stepRound(match.round, EMPTY_INPUT, match.round.durationMs) };
+    match = advanceMatchRound(match);
+    expect(match.stats.P1.roundsWon).toBe(1);
+    expect(match.stats.P2.roundsWon).toBe(1);
+    expect(match.isMatchPoint).toBe(true);
+    expect(match.round.durationMs).toBe(BLITZ_ROUND_DURATION_MS);
+    expect(match.round.timeRemainingMs).toBe(6000);
+
+    // R3: P2 (RUNNER) crosses to win 2-1 -> MATCH_OVER
+    match = { ...match, phase: 'ACTIVE', round: stepRound(match.round, makeInput({ swing: true }), SWING_DURATION_MS) };
+    match = advanceMatchRound(match);
+    expect(match.phase).toBe('MATCH_OVER');
+    expect(match.winnerPlayer).toBe('P2');
+  });
+
+  it('transitions to MATCH_OVER on winTarget (3 in Bo5) and stops swapping into new rounds', () => {
+    let match = createMatchState({ mode: '2P_DUEL', blitz: false, seed: 42 });
+
+    // R1: P1 (ANCHOR) wins (1-0)
+    match = { ...match, round: stepRound(match.round, makeInput({ swing: true, fire: true }), 160) };
+    match = advanceMatchRound(match);
+
+    // R2: P1 (RUNNER) wins (2-0)
+    match = { ...match, phase: 'ACTIVE', round: stepRound(match.round, makeInput({ swing: true }), SWING_DURATION_MS) };
+    match = advanceMatchRound(match);
+
+    // R3: P1 (ANCHOR) wins (3-0) -> MATCH_OVER, roles do not swap to R4
+    match = { ...match, phase: 'ACTIVE', round: stepRound(match.round, EMPTY_INPUT, match.round.durationMs) };
+    const roleBeforeMatchOver = match.p1Role;
+    const roundBeforeMatchOver = match.roundNumber;
+    const finishedMatch = advanceMatchRound(match);
+
+    expect(finishedMatch.phase).toBe('MATCH_OVER');
+    expect(finishedMatch.winnerPlayer).toBe('P1');
+    expect(finishedMatch.stats.P1.roundsWon).toBe(3);
+    expect(finishedMatch.roundNumber).toBe(roundBeforeMatchOver);
+    expect(finishedMatch.p1Role).toBe(roleBeforeMatchOver);
+
+    // Calling advanceMatchRound again on MATCH_OVER returns match unchanged
+    expect(advanceMatchRound(finishedMatch)).toBe(finishedMatch);
   });
 });

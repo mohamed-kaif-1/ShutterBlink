@@ -626,9 +626,10 @@ function drawHud(
   // Round subtitle under timer
   ctx.font = `700 ${compact ? 11 : 12}px ui-monospace, SFMono-Regular, Menlo, monospace`;
   ctx.fillStyle = match.isMatchPoint ? BAIT_AMBER : 'rgba(148, 163, 184, 0.85)';
+  const scoreTag = `P1 ${match.stats.P1.roundsWon} - ${match.stats.P2.roundsWon} P2`;
   const roundLabel = match.isMatchPoint
-    ? `ROUND ${match.roundNumber} // MATCH POINT`
-    : `ROUND ${match.roundNumber} // FIRST TO ${match.winTarget}`;
+    ? `ROUND ${match.roundNumber} · ${scoreTag} · MATCH POINT`
+    : `ROUND ${match.roundNumber} · ${scoreTag} · FIRST TO ${match.winTarget}`;
   ctx.fillText(roundLabel, width * 0.5, topY + timerFontSize + 2);
 
   // Player cards (Left = P1, Right = P2)

@@ -32,10 +32,13 @@ import {
   type EffectsState,
 } from '../render/effects';
 
+const ROUND_END_FLASH_MS = 900;
+
 interface UiSnapshot {
   phase: MatchPhase;
   roundNumber: number;
   winTarget: number;
+  blitz: boolean;
   p1Role: Role;
   p2Role: Role;
   isMatchPoint: boolean;
@@ -52,6 +55,7 @@ function snapshotFromMatch(match: MatchState): UiSnapshot {
     phase: match.phase,
     roundNumber: match.roundNumber,
     winTarget: match.winTarget,
+    blitz: match.config.blitz,
     p1Role: match.p1Role,
     p2Role: match.p2Role,
     isMatchPoint: match.isMatchPoint,
@@ -209,10 +213,9 @@ export default function GameView() {
     syncUi();
   }, [clearPendingInput, resetReplayState, syncUi]);
 
-  const handleNextRound = useCallback(() => {
-    synthRef.current?.unlock();
+  const advanceFromRoundEnd = useCallback(() => {
     const current = matchRef.current;
-    if (current.phase !== 'ROUND_END') {
+    if (current.phase !== 'ROUND_END' && current.phase !== 'KILLCAM') {
       return;
     }
     const next = advanceMatchRound(current);
@@ -223,9 +226,23 @@ export default function GameView() {
     syncUi();
   }, [clearPendingInput, resetReplayState, syncUi]);
 
+  const handleNextRound = useCallback(() => {
+    synthRef.current?.unlock();
+    advanceFromRoundEnd();
+  }, [advanceFromRoundEnd]);
+
   const handleRematch = useCallback(() => {
     startDuel();
   }, [startDuel]);
+
+  const handleReturnToTitle = useCallback(() => {
+    synthRef.current?.unlock();
+    matchRef.current = createInitialTitleMatch();
+    effectsRef.current = createEffectsState();
+    resetReplayState();
+    clearPendingInput();
+    syncUi();
+  }, [clearPendingInput, resetReplayState, syncUi]);
 
   const triggerAction = useCallback((action: keyof InputFrame) => {
     synthRef.current?.unlock();
@@ -306,7 +323,7 @@ export default function GameView() {
       }
 
       if (phase === 'MATCH_OVER') {
-        if (code === 'Space' || code === 'Enter' || code === 'KeyR') {
+        if (code === 'Enter' || code === 'KeyR') {
           e.preventDefault();
           handleRematch();
         }
@@ -318,7 +335,9 @@ export default function GameView() {
           e.preventDefault();
           matchRef.current.phase = 'ACTIVE';
           matchRef.current.phaseTimerMs = 0;
+          effectsRef.current = createEffectsState();
           resetReplayState();
+          clearPendingInput();
           syncUi();
         }
         return;
@@ -340,7 +359,15 @@ export default function GameView() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleNextRound, handleRematch, resetReplayState, startDuel, syncUi, toggleMute]);
+  }, [
+    clearPendingInput,
+    handleNextRound,
+    handleRematch,
+    resetReplayState,
+    startDuel,
+    syncUi,
+    toggleMute,
+  ]);
 
   // Fixed-timestep rAF accumulator loop (zero per-frame React state updates)
   useEffect(() => {
@@ -362,7 +389,10 @@ export default function GameView() {
         match.phaseTimerMs = Math.max(0, match.phaseTimerMs - dt);
         if (match.phaseTimerMs <= 0) {
           match.phase = 'ACTIVE';
+          match.phaseTimerMs = 0;
+          effectsRef.current = createEffectsState();
           resetReplayState();
+          clearPendingInput();
           syncUi();
         }
       } else if (match.phase === 'KILLCAM') {
@@ -372,11 +402,13 @@ export default function GameView() {
           killcamElapsedRef.current + dt,
         );
         if (match.phaseTimerMs <= 0) {
-          match.phase = 'ROUND_END';
-          match.phaseTimerMs = 0;
-          killcamSliceRef.current = [];
           synthRef.current?.playRoundEnd(match.round.winnerRole === 'ANCHOR');
-          syncUi();
+          advanceFromRoundEnd();
+        }
+      } else if (match.phase === 'ROUND_END') {
+        match.phaseTimerMs = Math.max(0, match.phaseTimerMs - dt);
+        if (match.phaseTimerMs <= 0) {
+          advanceFromRoundEnd();
         }
       }
 
@@ -457,6 +489,7 @@ export default function GameView() {
               match.phaseTimerMs = KILLCAM_DURATION_MS;
             } else {
               match.phase = 'ROUND_END';
+              match.phaseTimerMs = ROUND_END_FLASH_MS;
               synthRef.current?.playRoundEnd(nextRound.winnerRole === 'ANCHOR');
             }
             syncUi();
@@ -513,7 +546,7 @@ export default function GameView() {
 
     rafId = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(rafId);
-  }, [resetReplayState, syncUi]);
+  }, [advanceFromRoundEnd, clearPendingInput, resetReplayState, syncUi]);
 
   const anchorPlayer: PlayerId = ui.p1Role === 'ANCHOR' ? 'P1' : 'P2';
   const runnerPlayer: PlayerId = ui.p1Role === 'RUNNER' ? 'P1' : 'P2';
@@ -544,16 +577,25 @@ export default function GameView() {
           </span>
         </div>
 
-        <div className="flex items-center gap-3 sm:gap-4 text-xs font-mono">
-          <span className="text-slate-300">
-            P1 ({ui.p1Role}):{' '}
-            <strong className="text-[#00AEEF]">{ui.stats.P1.roundsWon}</strong>
-          </span>
-          <span className="text-slate-600">|</span>
-          <span className="text-slate-300">
-            P2 ({ui.p2Role}):{' '}
-            <strong className="text-[#00F0FF]">{ui.stats.P2.roundsWon}</strong>
-          </span>
+        <div className="flex items-center gap-2.5 sm:gap-4 text-xs font-mono">
+          <div className="flex items-center gap-2 rounded-lg border border-cyan-500/30 bg-[#0A1120] px-2.5 py-1">
+            <span className="text-slate-300">
+              P1 <strong className="text-[#00AEEF]">{ui.stats.P1.roundsWon}</strong>
+            </span>
+            <span className="text-slate-500">-</span>
+            <span className="text-slate-300">
+              <strong className="text-[#00F0FF]">{ui.stats.P2.roundsWon}</strong> P2
+            </span>
+            <span className="hidden md:inline-block text-slate-600">|</span>
+            <span className="hidden md:inline-block text-slate-400">
+              ROUND {ui.roundNumber} · FIRST TO {ui.winTarget}
+            </span>
+          </div>
+          {ui.isMatchPoint && (
+            <span className="hidden sm:inline-block rounded border border-amber-400/60 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold tracking-wider text-amber-300">
+              MATCH POINT
+            </span>
+          )}
           <button
             type="button"
             onClick={(e) => {
@@ -621,29 +663,64 @@ export default function GameView() {
 
         {/* Role Swap Banner */}
         {ui.phase === 'SWAP_BANNER' && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/70 backdrop-blur-[2px] px-4">
-            <div className="rounded-2xl border border-[#00AEEF]/60 bg-[#0A1120]/95 px-8 py-6 text-center shadow-[0_0_40px_rgba(0,174,239,0.28)]">
-              <p className="text-xs font-mono uppercase tracking-[0.26em] text-[#00AEEF] mb-1">
-                {ui.isMatchPoint ? 'MATCH POINT — 6.5s CLOCK' : `ROUND ${ui.roundNumber}`}
-              </p>
-              <h2 className="text-2xl sm:text-3xl font-black tracking-wider text-white mb-3">
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/75 backdrop-blur-[2px] px-4">
+            <div className="w-full max-w-xl rounded-2xl border border-[#00AEEF]/65 bg-[#0A1120]/95 px-6 sm:px-8 py-6 text-center shadow-[0_0_50px_rgba(0,174,239,0.3)]">
+              {ui.isMatchPoint ? (
+                <div className="inline-block rounded-full border border-amber-400/70 bg-amber-500/15 px-4 py-1 text-xs font-mono font-bold uppercase tracking-[0.22em] text-amber-300 mb-2">
+                  MATCH POINT — {ui.blitz ? '6.0s' : '6.5s'} CLOCK
+                </div>
+              ) : (
+                <p className="text-xs font-mono uppercase tracking-[0.26em] text-[#00AEEF] mb-1">
+                  ROUND {ui.roundNumber} · P1 {ui.stats.P1.roundsWon} - {ui.stats.P2.roundsWon} P2
+                </p>
+              )}
+              <h2 className="text-3xl sm:text-4xl font-black tracking-wider text-white mb-4">
                 SWAP ROLES
               </h2>
-              <div className="flex flex-wrap items-center justify-center gap-4 text-xs sm:text-sm font-mono">
-                <span className="rounded border border-sky-500/40 bg-sky-950/50 px-3 py-1.5 text-sky-200">
-                  P1: <strong>{ui.p1Role}</strong> (
-                  {ui.p1Role === 'ANCHOR' ? '[SPACE]' : '[A/S/D]'})
-                </span>
-                <span className="rounded border border-cyan-400/40 bg-cyan-950/50 px-3 py-1.5 text-cyan-200">
-                  P2: <strong>{ui.p2Role}</strong> (
-                  {ui.p2Role === 'ANCHOR' ? '[SPACE]' : '[J/K/L]'})
-                </span>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs sm:text-sm font-mono">
+                <div
+                  className={`rounded-xl border px-4 py-3 ${
+                    ui.p1Role === 'ANCHOR'
+                      ? 'border-sky-500/50 bg-sky-950/50 text-sky-100'
+                      : 'border-cyan-400/50 bg-cyan-950/50 text-cyan-100'
+                  }`}
+                >
+                  <div className="text-[11px] uppercase tracking-widest opacity-80 mb-0.5">
+                    PLAYER 1
+                  </div>
+                  <div className="text-base font-black">
+                    P1 -&gt; {ui.p1Role}{' '}
+                    <span className="text-xs font-bold opacity-90">
+                      {ui.p1Role === 'ANCHOR' ? '[SPACE]' : '[A/S/D]'}
+                    </span>
+                  </div>
+                </div>
+                <div
+                  className={`rounded-xl border px-4 py-3 ${
+                    ui.p2Role === 'ANCHOR'
+                      ? 'border-sky-500/50 bg-sky-950/50 text-sky-100'
+                      : 'border-cyan-400/50 bg-cyan-950/50 text-cyan-100'
+                  }`}
+                >
+                  <div className="text-[11px] uppercase tracking-widest opacity-80 mb-0.5">
+                    PLAYER 2
+                  </div>
+                  <div className="text-base font-black">
+                    P2 -&gt; {ui.p2Role}{' '}
+                    <span className="text-xs font-bold opacity-90">
+                      {ui.p2Role === 'ANCHOR' ? '[SPACE]' : '[J/K/L]'}
+                    </span>
+                  </div>
+                </div>
               </div>
+              <p className="mt-3 text-[11px] font-mono text-slate-400">
+                Starting next round automatically · [SPACE] to skip
+              </p>
             </div>
           </div>
         )}
 
-        {/* Round-End Overlay */}
+        {/* Round-End Flash Overlay (CROSSED / TIMEOUT) */}
         {ui.phase === 'ROUND_END' && (
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/65 px-4">
             <div className="w-full max-w-md rounded-2xl border border-cyan-500/40 bg-[#0A1120]/95 p-6 text-center shadow-[0_0_45px_rgba(0,174,239,0.22)]">
@@ -675,24 +752,87 @@ export default function GameView() {
 
         {/* Match-Over Overlay */}
         {ui.phase === 'MATCH_OVER' && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/78 backdrop-blur-sm px-4">
-            <div className="w-full max-w-md rounded-2xl border border-[#00F0FF]/50 bg-[#0A1120]/95 p-6 text-center shadow-[0_0_50px_rgba(0,240,255,0.25)]">
-              <p className="text-xs font-mono uppercase tracking-[0.26em] text-[#00F0FF] mb-1">
-                Match Complete
-              </p>
-              <h2 className="text-3xl font-black text-white mb-2">
-                {ui.winnerPlayer ?? 'P1'} WINS THE DUEL
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/82 backdrop-blur-sm px-4">
+            <div className="w-full max-w-xl rounded-2xl border border-[#00F0FF]/55 bg-[#0A1120]/95 p-6 text-center shadow-[0_0_55px_rgba(0,240,255,0.28)]">
+              <div className="inline-block rounded-full border border-[#00F0FF]/40 bg-cyan-950/50 px-3.5 py-1 text-xs font-mono font-bold uppercase tracking-[0.24em] text-[#00F0FF] mb-2">
+                {ui.winnerPlayer === 'P1' ? 'PLAYER 1 WINS' : 'PLAYER 2 WINS'}
+              </div>
+              <h2 className="text-3xl sm:text-4xl font-black text-white mb-1">
+                FINAL SCORE: {ui.stats.P1.roundsWon} - {ui.stats.P2.roundsWon}
               </h2>
-              <p className="text-sm font-mono text-slate-300 mb-5">
-                Final Score: P1 {ui.stats.P1.roundsWon} — {ui.stats.P2.roundsWon} P2
+              <p className="text-xs font-mono text-slate-400 mb-5">
+                First to {ui.winTarget} · {ui.roundNumber} Rounds Played
               </p>
-              <button
-                type="button"
-                onClick={handleRematch}
-                className="w-full cursor-pointer rounded-xl bg-[#00F0FF] hover:bg-[#67F7FF] active:scale-[0.99] px-6 py-3 text-sm font-black tracking-[0.14em] text-[#040812] shadow-[0_0_20px_rgba(0,240,255,0.4)] transition"
-              >
-                REMATCH [R / ENTER]
-              </button>
+
+              {/* Per-Player Stat Breakdown */}
+              <div className="grid grid-cols-2 gap-3 text-left text-xs font-mono mb-6">
+                {(['P1', 'P2'] as const).map((pid) => {
+                  const s = ui.stats[pid];
+                  const isWinner = ui.winnerPlayer === pid;
+                  return (
+                    <div
+                      key={pid}
+                      className={`rounded-xl border p-3.5 ${
+                        isWinner
+                          ? 'border-[#00F0FF]/55 bg-cyan-950/35'
+                          : 'border-slate-700/70 bg-slate-900/60'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="font-black text-sm text-white">
+                          {pid === 'P1' ? 'PLAYER 1' : 'PLAYER 2'}
+                        </span>
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
+                            isWinner
+                              ? 'bg-[#00F0FF]/20 text-[#00F0FF]'
+                              : 'bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {s.roundsWon} W
+                        </span>
+                      </div>
+                      <div className="space-y-1 text-slate-300">
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Fastest Shot</span>
+                          <span className="text-white font-bold">
+                            {s.fastestReactionMs !== null ? `${s.fastestReactionMs}ms` : '—'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Clean Hits</span>
+                          <span className="text-[#00AEEF] font-bold">{s.cleanHits}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Baits Landed</span>
+                          <span className="text-[#FFB800] font-bold">{s.baitsLanded}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Max Bait Streak</span>
+                          <span className="text-[#E879F9] font-bold">{s.maxBaitStreak}</span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-3">
+                <button
+                  type="button"
+                  onClick={handleRematch}
+                  className="flex-1 cursor-pointer rounded-xl bg-[#00F0FF] hover:bg-[#67F7FF] active:scale-[0.99] px-6 py-3 text-sm font-black tracking-[0.14em] text-[#040812] shadow-[0_0_20px_rgba(0,240,255,0.4)] transition"
+                >
+                  REMATCH [R / ENTER]
+                </button>
+                <button
+                  type="button"
+                  onClick={handleReturnToTitle}
+                  className="cursor-pointer rounded-xl border border-slate-600 bg-slate-900 hover:bg-slate-800 px-6 py-3 text-sm font-bold tracking-[0.12em] text-slate-200 transition"
+                >
+                  TITLE
+                </button>
+              </div>
             </div>
           </div>
         )}
