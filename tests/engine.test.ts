@@ -1,9 +1,448 @@
 import { describe, expect, it } from 'vitest';
+import {
+  ARENA_REF_WIDTH_PX,
+  BLITZ_ROUND_DURATION_MS,
+  DECOY_DURATION_MS,
+  FIXED_DT_MS,
+  GAP_END_X,
+  GAP_START_X,
+  JIGGLE_COOLDOWN_MS,
+  JIGGLE_PEAK_MS,
+  JIGGLE_PEAK_X,
+  JIGGLE_SHOULDER_HALF_WIDTH,
+  JIGGLE_TOTAL_MS,
+  MATCH_POINT_DURATION_MS,
+  ROUND_DURATION_MS,
+  RUNNER_CORE_HALF_WIDTH,
+  SCRAMBLE_DURATION_MS,
+  SIGHTLINE_X,
+  SWING_DURATION_MS,
+} from '../src/engine/constants';
+import { createPrng, randomRange } from '../src/engine/prng';
+import { createRoundState, EMPTY_INPUT, stepRound } from '../src/engine/simulation';
+import type { InputFrame, RoundState } from '../src/engine/types';
 
-describe('SHUTTERBLINK scaffold smoke test', () => {
-  it('verifies fixed 60 Hz tick duration math', () => {
-    const fixedDtMs = 1000 / 60;
-    expect(fixedDtMs).toBeCloseTo(16.6667, 3);
-    expect(Math.round(fixedDtMs * 60)).toBe(1000);
+function makeInput(overrides: Partial<InputFrame> = {}): InputFrame {
+  return { ...EMPTY_INPUT, ...overrides };
+}
+
+function advanceTicks(
+  initialState: RoundState,
+  ticks: number,
+  input: InputFrame = EMPTY_INPUT,
+  dtMs: number = FIXED_DT_MS,
+): RoundState {
+  let state = initialState;
+  for (let i = 0; i < ticks; i += 1) {
+    state = stepRound(state, input, dtMs);
+  }
+  return state;
+}
+
+describe('PRNG (Mulberry32)', () => {
+  it('produces identical deterministic sequences for equal seeds', () => {
+    for (const seed of [0, 42, 1337, 0xffffffff]) {
+      const rngA = createPrng(seed);
+      const rngB = createPrng(seed);
+      const seqA = Array.from({ length: 20 }, () => rngA());
+      const seqB = Array.from({ length: 20 }, () => rngB());
+      expect(seqA).toEqual(seqB);
+    }
+  });
+
+  it('produces distinct sequences for different seeds', () => {
+    const rngA = createPrng(101);
+    const rngB = createPrng(102);
+    const seqA = Array.from({ length: 10 }, () => rngA());
+    const seqB = Array.from({ length: 10 }, () => rngB());
+    expect(seqA).not.toEqual(seqB);
+  });
+
+  it('bounds createPrng in [0, 1) and randomRange in [min, max)', () => {
+    const rng = createPrng(987654);
+    for (let i = 0; i < 1000; i += 1) {
+      const value = rng();
+      expect(value).toBeGreaterThanOrEqual(0);
+      expect(value).toBeLessThan(1);
+    }
+
+    const min = 120;
+    const max = 350;
+    let sawLowerHalf = false;
+    let sawUpperHalf = false;
+    for (let i = 0; i < 200; i += 1) {
+      const ranged = randomRange(rng, min, max);
+      expect(ranged).toBeGreaterThanOrEqual(min);
+      expect(ranged).toBeLessThan(max);
+      if (ranged < (min + max) / 2) sawLowerHalf = true;
+      if (ranged >= (min + max) / 2) sawUpperHalf = true;
+    }
+    expect(sawLowerHalf).toBe(true);
+    expect(sawUpperHalf).toBe(true);
+  });
+});
+
+describe('Initial round state', () => {
+  it('initializes standard 8000ms clock, resources, position, and action', () => {
+    const round = createRoundState();
+    expect(round.tick).toBe(0);
+    expect(round.durationMs).toBe(ROUND_DURATION_MS);
+    expect(round.timeRemainingMs).toBe(8000);
+    expect(round.anchorAmmo).toBe(1);
+    expect(round.decoyCharges).toBe(1);
+    expect(round.decoyActive).toBe(false);
+    expect(round.runnerX).toBe(GAP_START_X);
+    expect(round.runnerAction).toBe('IDLE');
+    expect(round.jiggleCooldownMs).toBe(0);
+    expect(round.finished).toBe(false);
+    expect(round.winnerRole).toBeNull();
+    expect(round.outcome).toBeNull();
+    expect(round.reactionMs).toBeNull();
+    expect(round.missDistancePx).toBe(0);
+  });
+
+  it('respects custom match-point and blitz round durations', () => {
+    expect(createRoundState(MATCH_POINT_DURATION_MS).timeRemainingMs).toBe(6500);
+    expect(createRoundState(BLITZ_ROUND_DURATION_MS).timeRemainingMs).toBe(6000);
+  });
+});
+
+describe('JIGGLE_BAIT movement and cooldown', () => {
+  it('follows piecewise linear trajectory (0..120ms peak 0.435, 120..260ms return 0.36) without crossing sightline', () => {
+    let state = createRoundState();
+
+    // Step 60ms: halfway to JIGGLE_PEAK_MS (120ms)
+    state = stepRound(state, makeInput({ jiggle: true }), 60);
+    expect(state.runnerAction).toBe('JIGGLE_BAIT');
+    expect(state.actionElapsedMs).toBe(60);
+    expect(state.runnerX).toBeCloseTo((GAP_START_X + JIGGLE_PEAK_X) / 2, 6);
+    expect(state.runnerX).toBeLessThan(SIGHTLINE_X);
+
+    // Step +60ms -> 120ms exact peak (0.435)
+    state = stepRound(state, EMPTY_INPUT, 60);
+    expect(state.actionElapsedMs).toBe(JIGGLE_PEAK_MS);
+    expect(state.runnerX).toBeCloseTo(JIGGLE_PEAK_X, 6);
+    expect(state.runnerX + JIGGLE_SHOULDER_HALF_WIDTH).toBeLessThan(SIGHTLINE_X);
+
+    // Step +70ms -> 190ms (halfway back from 120ms to 260ms)
+    state = stepRound(state, EMPTY_INPUT, 70);
+    expect(state.actionElapsedMs).toBe(190);
+    expect(state.runnerX).toBeCloseTo((JIGGLE_PEAK_X + GAP_START_X) / 2, 6);
+
+    // Step +70ms -> 260ms completes jiggle and resets to IDLE at GAP_START_X
+    state = stepRound(state, EMPTY_INPUT, 70);
+    expect(state.runnerAction).toBe('IDLE');
+    expect(state.runnerX).toBe(GAP_START_X);
+    expect(state.actionElapsedMs).toBe(0);
+  });
+
+  it('never crosses SIGHTLINE_X across 60 Hz ticks during a jiggle', () => {
+    let state = stepRound(createRoundState(), makeInput({ jiggle: true }), FIXED_DT_MS);
+    for (let i = 0; i < 20; i += 1) {
+      expect(state.runnerX).toBeLessThanOrEqual(JIGGLE_PEAK_X + 1e-9);
+      expect(state.runnerX + JIGGLE_SHOULDER_HALF_WIDTH).toBeLessThan(SIGHTLINE_X);
+      state = stepRound(state, EMPTY_INPUT, FIXED_DT_MS);
+    }
+    expect(state.runnerAction).toBe('IDLE');
+  });
+
+  it('enforces 700ms cooldown blocking immediate re-jiggle until cooldown reaches 0', () => {
+    // Trigger jiggle with dt=260ms so runner returns to IDLE immediately with full 700ms cooldown
+    let state = stepRound(createRoundState(), makeInput({ jiggle: true }), JIGGLE_TOTAL_MS);
+    expect(state.runnerAction).toBe('IDLE');
+    expect(state.jiggleCooldownMs).toBe(JIGGLE_COOLDOWN_MS);
+
+    // Attempt re-jiggle after 400ms (remaining cooldown 300ms > 0) -> blocked
+    state = stepRound(state, makeInput({ jiggle: true }), 400);
+    expect(state.runnerAction).toBe('IDLE');
+    expect(state.jiggleCooldownMs).toBe(300);
+
+    // Step 299ms (remaining cooldown 1ms > 0) -> still blocked
+    state = stepRound(state, makeInput({ jiggle: true }), 299);
+    expect(state.runnerAction).toBe('IDLE');
+    expect(state.jiggleCooldownMs).toBe(1);
+
+    // Step 1ms -> cooldown hits 0 on step 2, allowing jiggle to trigger immediately
+    state = stepRound(state, makeInput({ jiggle: true }), 1);
+    expect(state.runnerAction).toBe('JIGGLE_BAIT');
+    expect(state.jiggleCooldownMs).toBe(JIGGLE_COOLDOWN_MS);
+  });
+});
+
+describe('FULL_SWING non-cancelable commit and CROSSED', () => {
+  it('cannot be canceled or interrupted by jiggle or decoy once started', () => {
+    let state = stepRound(createRoundState(), makeInput({ swing: true }), 80);
+    expect(state.runnerAction).toBe('FULL_SWING');
+    expect(state.runnerX).toBeCloseTo(
+      GAP_START_X + (GAP_END_X - GAP_START_X) * (80 / SWING_DURATION_MS),
+      6,
+    );
+
+    // Attempt to cancel with jiggle and decoy mid-swing
+    state = stepRound(state, makeInput({ jiggle: true, decoy: true }), 80);
+    expect(state.runnerAction).toBe('FULL_SWING');
+    expect(state.actionElapsedMs).toBe(160);
+    expect(state.runnerX).toBeCloseTo(SIGHTLINE_X, 6);
+    expect(state.decoyCharges).toBe(1);
+    expect(state.decoyActive).toBe(false);
+    expect(state.jiggleCooldownMs).toBe(0);
+  });
+
+  it('wins as CROSSED for Runner upon reaching GAP_END_X alive', () => {
+    let state = stepRound(createRoundState(), makeInput({ swing: true }), 160);
+    expect(state.finished).toBe(false);
+
+    state = stepRound(state, EMPTY_INPUT, 160);
+    expect(state.runnerX).toBe(GAP_END_X);
+    expect(state.finished).toBe(true);
+    expect(state.winnerRole).toBe('RUNNER');
+    expect(state.outcome).toBe('CROSSED');
+    expect(state.missDistancePx).toBe(0);
+  });
+});
+
+describe('HOLO_DECOY charges, traversal, scramble, and restrictions', () => {
+  it('enforces 1 charge per round, traverses 0.36 -> 0.64 over 420ms, and runs 350ms scramble', () => {
+    let state = stepRound(createRoundState(), makeInput({ decoy: true }), 210);
+    expect(state.decoyCharges).toBe(0);
+    expect(state.decoyActive).toBe(true);
+    expect(state.decoyElapsedMs).toBe(210);
+    expect(state.decoyX).toBeCloseTo(SIGHTLINE_X, 6);
+    expect(state.scrambleRemainingMs).toBe(SCRAMBLE_DURATION_MS);
+
+    // Step 140ms -> 350ms elapsed; scramble decays to 210ms on this tick (step 2 runs before step 3/4)
+    state = stepRound(state, makeInput({ decoy: true }), 140);
+    expect(state.decoyActive).toBe(true);
+    expect(state.decoyElapsedMs).toBe(350);
+    expect(state.scrambleRemainingMs).toBe(SCRAMBLE_DURATION_MS - 140);
+
+    // Step +70ms -> 420ms total decoy transit completes and deactivates
+    state = stepRound(state, EMPTY_INPUT, 70);
+    expect(state.decoyElapsedMs).toBe(DECOY_DURATION_MS);
+    expect(state.decoyX).toBe(GAP_END_X);
+    expect(state.decoyActive).toBe(false);
+
+    // Second decoy attempt in same round is ignored (0 charges)
+    state = stepRound(state, makeInput({ decoy: true }), 140);
+    expect(state.decoyActive).toBe(false);
+    expect(state.decoyCharges).toBe(0);
+    expect(state.scrambleRemainingMs).toBe(0);
+  });
+
+  it('blocks decoy deployment when triggered alongside or during FULL_SWING', () => {
+    const simultaneous = stepRound(
+      createRoundState(),
+      makeInput({ swing: true, decoy: true }),
+      50,
+    );
+    expect(simultaneous.runnerAction).toBe('FULL_SWING');
+    expect(simultaneous.decoyActive).toBe(false);
+    expect(simultaneous.decoyCharges).toBe(1);
+    expect(simultaneous.scrambleRemainingMs).toBe(0);
+
+    const midSwing = stepRound(simultaneous, makeInput({ decoy: true }), 50);
+    expect(midSwing.decoyActive).toBe(false);
+    expect(midSwing.decoyCharges).toBe(1);
+  });
+});
+
+describe('Anchor shot evaluation and single-bullet limit', () => {
+  it('records HIT, Anchor win, exact reactionMs, and missDistancePx === 0 when FULL_SWING intersects SIGHTLINE_X', () => {
+    let state = stepRound(createRoundState(), makeInput({ swing: true }), 100);
+    state = stepRound(state, makeInput({ fire: true }), 60);
+
+    expect(state.finished).toBe(true);
+    expect(state.anchorAmmo).toBe(0);
+    expect(state.outcome).toBe('HIT');
+    expect(state.winnerRole).toBe('ANCHOR');
+    expect(state.reactionMs).toBe(160);
+    expect(state.missDistancePx).toBe(0);
+  });
+
+  it('honors core hitbox edges around RUNNER_CORE_HALF_WIDTH during FULL_SWING', () => {
+    // At t = 86ms: |runnerX - 0.50| = 0.06475 <= 0.065 -> HIT
+    const hitEdge = stepRound(
+      createRoundState(),
+      makeInput({ swing: true, fire: true }),
+      86,
+    );
+    expect(hitEdge.outcome).toBe('HIT');
+    expect(hitEdge.reactionMs).toBe(86);
+
+    // At t = 85ms: |runnerX - 0.50| = 0.065625 > 0.065 -> WHIFF_EMPTY
+    const earlyMiss = stepRound(
+      createRoundState(),
+      makeInput({ swing: true, fire: true }),
+      85,
+    );
+    expect(earlyMiss.outcome).toBe('WHIFF_EMPTY');
+    expect(earlyMiss.winnerRole).toBe('RUNNER');
+    expect(earlyMiss.missDistancePx).toBeGreaterThan(0);
+  });
+
+  it.each([
+    { label: 'early FULL_SWING (t=70ms)', swingFirstMs: 70, fireStepMs: 10 },
+    { label: 'late FULL_SWING (t=245ms)', swingFirstMs: 200, fireStepMs: 45 },
+  ])('records WHIFF_EMPTY with positive missDistancePx for $label outside core hitbox', ({
+    swingFirstMs,
+    fireStepMs,
+  }) => {
+    let state = stepRound(createRoundState(), makeInput({ swing: true }), swingFirstMs);
+    state = stepRound(state, makeInput({ fire: true }), fireStepMs);
+
+    expect(state.finished).toBe(true);
+    expect(state.anchorAmmo).toBe(0);
+    expect(state.outcome).toBe('WHIFF_EMPTY');
+    expect(state.winnerRole).toBe('RUNNER');
+    expect(state.reactionMs).toBeNull();
+    expect(Math.abs(state.runnerX - SIGHTLINE_X)).toBeGreaterThan(RUNNER_CORE_HALF_WIDTH);
+    expect(state.missDistancePx).toBeGreaterThan(0);
+  });
+
+  it('records WHIFF_EMPTY when firing while Runner is IDLE', () => {
+    const state = stepRound(createRoundState(), makeInput({ fire: true }), FIXED_DT_MS);
+    expect(state.finished).toBe(true);
+    expect(state.outcome).toBe('WHIFF_EMPTY');
+    expect(state.winnerRole).toBe('RUNNER');
+    expect(state.missDistancePx).toBe(
+      Math.round(Math.abs(SIGHTLINE_X - GAP_START_X) * ARENA_REF_WIDTH_PX),
+    );
+  });
+
+  it('records BAITED_JIGGLE with 5px missDistancePx when shot fires at jiggle peak', () => {
+    const state = stepRound(
+      createRoundState(),
+      makeInput({ jiggle: true, fire: true }),
+      JIGGLE_PEAK_MS,
+    );
+
+    expect(state.finished).toBe(true);
+    expect(state.anchorAmmo).toBe(0);
+    expect(state.outcome).toBe('BAITED_JIGGLE');
+    expect(state.winnerRole).toBe('RUNNER');
+    expect(state.reactionMs).toBeNull();
+    expect(state.missDistancePx).toBe(5);
+  });
+
+  it('records BAITED_DECOY when shot fires during active HOLO_DECOY without jiggle', () => {
+    let state = stepRound(createRoundState(), makeInput({ decoy: true }), 105);
+    state = stepRound(state, makeInput({ fire: true }), 105);
+
+    expect(state.finished).toBe(true);
+    expect(state.decoyActive).toBe(true);
+    expect(state.outcome).toBe('BAITED_DECOY');
+    expect(state.winnerRole).toBe('RUNNER');
+    expect(state.missDistancePx).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('Strict shot evaluation precedence (HIT > BAITED_JIGGLE > BAITED_DECOY > WHIFF_EMPTY)', () => {
+  it('prioritizes HIT over BAITED_DECOY when decoy is active during a valid FULL_SWING core hit', () => {
+    // Launch decoy first, then immediately start FULL_SWING while decoy is still traversing
+    let state = stepRound(createRoundState(), makeInput({ decoy: true }), 50);
+    expect(state.decoyActive).toBe(true);
+
+    state = stepRound(state, makeInput({ swing: true }), 160);
+    expect(state.decoyActive).toBe(true);
+    expect(state.runnerAction).toBe('FULL_SWING');
+
+    const hitState = stepRound(state, makeInput({ fire: true }), 1);
+    expect(hitState.decoyActive).toBe(true);
+    expect(hitState.outcome).toBe('HIT');
+    expect(hitState.winnerRole).toBe('ANCHOR');
+    expect(hitState.missDistancePx).toBe(0);
+  });
+
+  it('prioritizes BAITED_JIGGLE over BAITED_DECOY when JIGGLE_BAIT and HOLO_DECOY overlap', () => {
+    const state = stepRound(
+      createRoundState(),
+      makeInput({ jiggle: true, decoy: true, fire: true }),
+      JIGGLE_PEAK_MS,
+    );
+
+    expect(state.decoyActive).toBe(true);
+    expect(state.runnerAction).toBe('JIGGLE_BAIT');
+    expect(state.outcome).toBe('BAITED_JIGGLE');
+    expect(state.winnerRole).toBe('RUNNER');
+    expect(state.missDistancePx).toBe(5);
+  });
+
+  it('prioritizes BAITED_DECOY over WHIFF_EMPTY on an early FULL_SWING miss while decoy is active', () => {
+    let state = stepRound(createRoundState(), makeInput({ decoy: true }), 50);
+    state = stepRound(state, makeInput({ swing: true, fire: true }), 40);
+
+    expect(state.decoyActive).toBe(true);
+    expect(state.runnerAction).toBe('FULL_SWING');
+    expect(state.outcome).toBe('BAITED_DECOY');
+    expect(state.winnerRole).toBe('RUNNER');
+  });
+});
+
+describe('Round clock timeout and post-finish immutability', () => {
+  it('resolves TIMEOUT for Anchor when clock reaches 0ms over 60 Hz ticks', () => {
+    const finalState = advanceTicks(createRoundState(ROUND_DURATION_MS), 480);
+
+    expect(finalState.tick).toBe(480);
+    expect(finalState.timeRemainingMs).toBe(0);
+    expect(finalState.finished).toBe(true);
+    expect(finalState.winnerRole).toBe('ANCHOR');
+    expect(finalState.outcome).toBe('TIMEOUT');
+    expect(finalState.anchorAmmo).toBe(1);
+  });
+
+  it('returns state unchanged on stepRound once finished === true (no double evaluation)', () => {
+    const finishedByShot = stepRound(
+      createRoundState(),
+      makeInput({ jiggle: true, fire: true }),
+      JIGGLE_PEAK_MS,
+    );
+    expect(finishedByShot.finished).toBe(true);
+
+    const afterShotStep = stepRound(
+      finishedByShot,
+      makeInput({ swing: true, decoy: true, fire: true }),
+      160,
+    );
+    expect(afterShotStep).toBe(finishedByShot);
+
+    const finishedByTimeout = stepRound(createRoundState(100), EMPTY_INPUT, 100);
+    expect(finishedByTimeout.outcome).toBe('TIMEOUT');
+    const afterTimeoutStep = stepRound(
+      finishedByTimeout,
+      makeInput({ fire: true, swing: true }),
+      50,
+    );
+    expect(afterTimeoutStep).toBe(finishedByTimeout);
+  });
+});
+
+describe('Pure engine boundary (no DOM/browser references)', () => {
+  it('contains zero window, document, HTMLCanvasElement, or CanvasRenderingContext2D references in src/engine/', async () => {
+    const fsSpecifier = 'node:fs';
+    const fs = (await import(/* @vite-ignore */ fsSpecifier)) as {
+      readdirSync: (path: URL) => string[];
+      readFileSync: (path: URL, encoding: 'utf8') => string;
+    };
+
+    const engineDirUrl = new URL('../src/engine/', import.meta.url);
+    const engineFiles = fs
+      .readdirSync(engineDirUrl)
+      .filter((name) => name.endsWith('.ts'));
+
+    expect(engineFiles.length).toBeGreaterThanOrEqual(4);
+
+    const forbiddenIdentifiers = [
+      /\bwindow\b/,
+      /\bdocument\b/,
+      /\bHTMLCanvasElement\b/,
+      /\bCanvasRenderingContext2D\b/,
+    ];
+
+    for (const file of engineFiles) {
+      const source = fs.readFileSync(new URL(file, engineDirUrl), 'utf8');
+      for (const pattern of forbiddenIdentifiers) {
+        expect(source, `${file} must not match ${pattern}`).not.toMatch(pattern);
+      }
+    }
   });
 });
