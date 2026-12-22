@@ -84,3 +84,22 @@ export interface MatchState {
   stats: Record<PlayerId, PlayerMatchStats>;
   winnerPlayer: PlayerId | null;
 }
+
+export interface ProTimingProfile {
+  tag: string;
+  isLiveCapture: boolean;
+  anchorReactionMs: {
+    p10: number;
+    p25: number;
+    p50: number;
+    p75: number;
+    p90: number;
+  };
+  anchorBaitResistance: number;
+  runnerPacing: {
+    jiggleWeight: number;
+    decoyWeight: number;
+    swingWeight: number;
+    lateClockSwingBoost: number;
+  };
+}

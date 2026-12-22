@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createSynthAudio, type SynthAudio } from '../audio/synthAudio';
 import {
   FIXED_DT_MS,
   KILLCAM_DURATION_MS,
@@ -11,6 +12,7 @@ import {
 } from '../engine/constants';
 import { createReplayBuffer, type ReplayBuffer } from '../engine/replayBuffer';
 import { advanceMatchRound, createMatchState, stepRound } from '../engine/simulation';
+import { loadBoothStats, saveMutePreference } from '../engine/storage';
 import type {
   InputFrame,
   MatchPhase,
@@ -149,12 +151,19 @@ export default function GameView() {
   const replayBufferRef = useRef<ReplayBuffer>(createReplayBuffer(REPLAY_BUFFER_CAPACITY));
   const killcamSliceRef = useRef<ReplayFrame[]>([]);
   const killcamElapsedRef = useRef<number>(0);
+  const lastWarningBucketRef = useRef<number>(6);
   const pendingInputRef = useRef<InputFrame>({
     jiggle: false,
     decoy: false,
     swing: false,
     fire: false,
   });
+
+  const [muted, setMuted] = useState<boolean>(() => loadBoothStats().muted);
+  const synthRef = useRef<SynthAudio | null>(null);
+  if (synthRef.current === null) {
+    synthRef.current = createSynthAudio(muted);
+  }
 
   const [ui, setUi] = useState<UiSnapshot>(() => snapshotFromMatch(matchRef.current));
 
@@ -173,9 +182,21 @@ export default function GameView() {
     replayBufferRef.current.resetBuffer();
     killcamSliceRef.current = [];
     killcamElapsedRef.current = 0;
+    lastWarningBucketRef.current = 6;
+  }, []);
+
+  const toggleMute = useCallback(() => {
+    synthRef.current?.unlock();
+    setMuted((prev) => {
+      const next = !prev;
+      synthRef.current?.setMuted(next);
+      saveMutePreference(next);
+      return next;
+    });
   }, []);
 
   const startDuel = useCallback(() => {
+    synthRef.current?.unlock();
     const fresh = createMatchState({
       mode: '2P_DUEL',
       blitz: false,
@@ -189,6 +210,7 @@ export default function GameView() {
   }, [clearPendingInput, resetReplayState, syncUi]);
 
   const handleNextRound = useCallback(() => {
+    synthRef.current?.unlock();
     const current = matchRef.current;
     if (current.phase !== 'ROUND_END') {
       return;
@@ -206,6 +228,7 @@ export default function GameView() {
   }, [startDuel]);
 
   const triggerAction = useCallback((action: keyof InputFrame) => {
+    synthRef.current?.unlock();
     if (matchRef.current.phase !== 'ACTIVE') {
       return;
     }
@@ -255,8 +278,16 @@ export default function GameView() {
         return;
       }
 
+      synthRef.current?.unlock();
+
       const phase = matchRef.current.phase;
       const code = e.code;
+
+      if (code === 'KeyM') {
+        e.preventDefault();
+        toggleMute();
+        return;
+      }
 
       if (phase === 'TITLE') {
         if (code === 'Space' || code === 'Enter') {
@@ -309,7 +340,7 @@ export default function GameView() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleNextRound, handleRematch, resetReplayState, startDuel, syncUi]);
+  }, [handleNextRound, handleRematch, resetReplayState, startDuel, syncUi, toggleMute]);
 
   // Fixed-timestep rAF accumulator loop (zero per-frame React state updates)
   useEffect(() => {
@@ -344,6 +375,7 @@ export default function GameView() {
           match.phase = 'ROUND_END';
           match.phaseTimerMs = 0;
           killcamSliceRef.current = [];
+          synthRef.current?.playRoundEnd(match.round.winnerRole === 'ANCHOR');
           syncUi();
         }
       }
@@ -363,9 +395,20 @@ export default function GameView() {
           pendingInputRef.current.swing = false;
           pendingInputRef.current.fire = false;
 
-          const prevAmmo = match.round.anchorAmmo;
-          const nextRound = stepRound(match.round, input, FIXED_DT_MS);
+          const prevRound = match.round;
+          const nextRound = stepRound(prevRound, input, FIXED_DT_MS);
           match.round = nextRound;
+
+          if (
+            prevRound.runnerAction !== 'JIGGLE_BAIT' &&
+            nextRound.runnerAction === 'JIGGLE_BAIT'
+          ) {
+            synthRef.current?.playJiggle();
+          }
+
+          if (!prevRound.decoyActive && nextRound.decoyActive) {
+            synthRef.current?.playHoloDecoy();
+          }
 
           const shotFired = nextRound.finished && isShotOutcome(nextRound.outcome);
           replayBufferRef.current.pushFrame({
@@ -386,8 +429,21 @@ export default function GameView() {
             reactionMs: nextRound.reactionMs,
           });
 
-          if (prevAmmo > 0 && nextRound.anchorAmmo === 0) {
-            triggerShotEffects(effects, nextRound.outcome === 'HIT', SIGHTLINE_X);
+          if (prevRound.anchorAmmo > 0 && nextRound.anchorAmmo === 0) {
+            const isHit = nextRound.outcome === 'HIT';
+            triggerShotEffects(effects, isHit, SIGHTLINE_X);
+            synthRef.current?.playRailShot(isHit);
+            synthRef.current?.playSlowMoEnter();
+          } else if (
+            !nextRound.finished &&
+            nextRound.timeRemainingMs > 0 &&
+            nextRound.timeRemainingMs <= 2500
+          ) {
+            const bucket = Math.ceil(nextRound.timeRemainingMs / 500);
+            if (bucket < lastWarningBucketRef.current) {
+              lastWarningBucketRef.current = bucket;
+              synthRef.current?.playTickWarning();
+            }
           }
 
           if (nextRound.finished) {
@@ -401,6 +457,7 @@ export default function GameView() {
               match.phaseTimerMs = KILLCAM_DURATION_MS;
             } else {
               match.phase = 'ROUND_END';
+              synthRef.current?.playRoundEnd(nextRound.winnerRole === 'ANCHOR');
             }
             syncUi();
           }
@@ -487,7 +544,7 @@ export default function GameView() {
           </span>
         </div>
 
-        <div className="flex items-center gap-4 text-xs font-mono">
+        <div className="flex items-center gap-3 sm:gap-4 text-xs font-mono">
           <span className="text-slate-300">
             P1 ({ui.p1Role}):{' '}
             <strong className="text-[#00AEEF]">{ui.stats.P1.roundsWon}</strong>
@@ -497,6 +554,20 @@ export default function GameView() {
             P2 ({ui.p2Role}):{' '}
             <strong className="text-[#00F0FF]">{ui.stats.P2.roundsWon}</strong>
           </span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              toggleMute();
+            }}
+            className={`cursor-pointer rounded border px-2.5 py-1 text-[11px] font-mono font-bold tracking-wider transition ${
+              muted
+                ? 'border-rose-500/50 bg-rose-950/50 text-rose-300 hover:bg-rose-900/60'
+                : 'border-cyan-500/40 bg-cyan-950/50 text-cyan-200 hover:bg-cyan-900/60'
+            }`}
+          >
+            {muted ? '[M] MUTED' : '[M] SOUND ON'}
+          </button>
         </div>
       </header>
 
