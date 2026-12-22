@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "source": "synthetic",
+  "tag": "DEFAULT PRO BENCHMARK",
+  "isLiveCapture": false,
+  "anchorReactionMs": {
+    "p10": 158,
+    "p25": 172,
+    "p50": 185,
+    "p75": 208,
+    "p90": 236
+  },
+  "anchorBaitResistance": 0.78,
+  "runnerPacing": {
+    "jiggleWeight": 0.48,
+    "decoyWeight": 0.22,
+    "swingWeight": 0.3,
+    "lateClockSwingBoost": 0.35
+  }
+}
