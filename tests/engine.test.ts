@@ -25,6 +25,11 @@ import {
   SWING_DURATION_MS,
 } from '../src/engine/constants';
 import { createPrng, randomRange } from '../src/engine/prng';
+import {
+  createProAiController,
+  DEFAULT_PRO_PROFILE,
+  sampleReactionDelayMs,
+} from '../src/engine/proAi';
 import { createReplayBuffer } from '../src/engine/replayBuffer';
 import {
   advanceMatchRound,
@@ -817,5 +822,168 @@ describe('Match flow, role swapping, stats, and Match Point (Bo5 & Blitz)', () =
 
     // Calling advanceMatchRound again on MATCH_OVER returns match unchanged
     expect(advanceMatchRound(finishedMatch)).toBe(finishedMatch);
+  });
+});
+
+describe('Pro-Tendency AI (proAi.ts)', () => {
+  it('exposes valid DEFAULT_PRO_PROFILE quantiles, bait resistance, and positive pacing weights', () => {
+    const { p10, p25, p50, p75, p90 } = DEFAULT_PRO_PROFILE.anchorReactionMs;
+    expect(p10).toBeLessThanOrEqual(p25);
+    expect(p25).toBeLessThanOrEqual(p50);
+    expect(p50).toBeLessThanOrEqual(p75);
+    expect(p75).toBeLessThanOrEqual(p90);
+
+    expect(DEFAULT_PRO_PROFILE.anchorBaitResistance).toBeGreaterThanOrEqual(0);
+    expect(DEFAULT_PRO_PROFILE.anchorBaitResistance).toBeLessThanOrEqual(1);
+
+    expect(DEFAULT_PRO_PROFILE.runnerPacing.jiggleWeight).toBeGreaterThan(0);
+    expect(DEFAULT_PRO_PROFILE.runnerPacing.decoyWeight).toBeGreaterThan(0);
+    expect(DEFAULT_PRO_PROFILE.runnerPacing.swingWeight).toBeGreaterThan(0);
+    expect(DEFAULT_PRO_PROFILE.runnerPacing.lateClockSwingBoost).toBeGreaterThanOrEqual(0);
+  });
+
+  it('keeps sampleReactionDelayMs within [p10, p90] and deterministic for equal seeds', () => {
+    const { p10, p90 } = DEFAULT_PRO_PROFILE.anchorReactionMs;
+    const rngA = createPrng(2026);
+    const rngB = createPrng(2026);
+
+    const samplesA = Array.from({ length: 100 }, () => sampleReactionDelayMs(DEFAULT_PRO_PROFILE, rngA));
+    const samplesB = Array.from({ length: 100 }, () => sampleReactionDelayMs(DEFAULT_PRO_PROFILE, rngB));
+
+    expect(samplesA).toEqual(samplesB);
+    for (const ms of samplesA) {
+      expect(ms).toBeGreaterThanOrEqual(p10);
+      expect(ms).toBeLessThanOrEqual(p90);
+    }
+
+    // Boundary PRNG edge values map cleanly to p10 and p90
+    expect(sampleReactionDelayMs(DEFAULT_PRO_PROFILE, () => 0)).toBe(p10);
+    expect(sampleReactionDelayMs(DEFAULT_PRO_PROFILE, () => 0.999999)).toBe(p90);
+  });
+
+  it('produces identical full-round decisions for equal seeds and varies across different seeds', () => {
+    const runSimulatedMatchTrace = (seed: number): string[] => {
+      const ai = createProAiController(DEFAULT_PRO_PROFILE, seed);
+      const trace: string[] = [];
+
+      for (let roundNumber = 1; roundNumber <= 5; roundNumber += 1) {
+        let round = createRoundState(ROUND_DURATION_MS);
+        while (!round.finished) {
+          const runnerCmd = ai.decideRunner(round, roundNumber);
+          const fire = ai.decideAnchor(round);
+          trace.push(
+            `${roundNumber}:${round.tick}:${Number(runnerCmd.jiggle)}${Number(runnerCmd.decoy)}${Number(runnerCmd.swing)}${Number(fire)}`,
+          );
+          round = stepRound(round, { ...runnerCmd, fire }, FIXED_DT_MS);
+        }
+      }
+      return trace;
+    };
+
+    const traceSeed42A = runSimulatedMatchTrace(42);
+    const traceSeed42B = runSimulatedMatchTrace(42);
+    const traceSeed999 = runSimulatedMatchTrace(999);
+
+    expect(traceSeed42A).toEqual(traceSeed42B);
+    expect(traceSeed42A).not.toEqual(traceSeed999);
+  });
+
+  it('strictly obeys runner action legality, cooldown, and decoy charge bounds across 12 full simulated rounds', () => {
+    const ai = createProAiController(DEFAULT_PRO_PROFILE, 777);
+
+    // Direct state guard checks
+    const baseRound = createRoundState();
+    const cooldownRound: RoundState = { ...baseRound, tick: 1, jiggleCooldownMs: 250, decoyCharges: 0, decoyActive: true };
+    for (let i = 0; i < 20; i += 1) {
+      const cmd = ai.decideRunner({ ...cooldownRound, tick: i + 1 }, 1);
+      expect(cmd.jiggle).toBe(false);
+      expect(cmd.decoy).toBe(false);
+    }
+
+    const midSwingRound: RoundState = { ...baseRound, tick: 5, runnerAction: 'FULL_SWING' };
+    expect(ai.decideRunner(midSwingRound, 1)).toEqual({
+      jiggle: false,
+      decoy: false,
+      swing: false,
+    });
+
+    // 12 full simulated 60 Hz rounds
+    for (let r = 1; r <= 12; r += 1) {
+      const roundAi = createProAiController(DEFAULT_PRO_PROFILE, 1000 + r);
+      let round = createRoundState(ROUND_DURATION_MS);
+
+      while (!round.finished) {
+        const cmd = roundAi.decideRunner(round, r);
+
+        // Never jiggle and swing on the same tick
+        expect(cmd.jiggle && cmd.swing).toBe(false);
+
+        if (cmd.jiggle) {
+          expect(round.jiggleCooldownMs).toBe(0);
+          expect(round.runnerAction).toBe('IDLE');
+        }
+        if (cmd.decoy) {
+          expect(round.decoyCharges).toBeGreaterThan(0);
+          expect(round.decoyActive).toBe(false);
+          expect(round.runnerAction).not.toBe('FULL_SWING');
+        }
+        if (cmd.swing) {
+          expect(round.runnerAction).toBe('IDLE');
+        }
+
+        const fire = roundAi.decideAnchor(round);
+        round = stepRound(round, { ...cmd, fire }, FIXED_DT_MS);
+      }
+    }
+  });
+
+  it('never fires when anchorAmmo === 0 or finished === true, and hits FULL_SWING within pro reaction window', () => {
+    const ai = createProAiController(DEFAULT_PRO_PROFILE, 123);
+
+    const emptyAmmoRound: RoundState = {
+      ...createRoundState(),
+      tick: 10,
+      runnerAction: 'FULL_SWING',
+      actionElapsedMs: 250,
+      anchorAmmo: 0,
+    };
+    expect(ai.decideAnchor(emptyAmmoRound)).toBe(false);
+
+    const finishedRound: RoundState = {
+      ...createRoundState(),
+      tick: 11,
+      runnerAction: 'FULL_SWING',
+      actionElapsedMs: 250,
+      finished: true,
+    };
+    expect(ai.decideAnchor(finishedRound)).toBe(false);
+
+    // Run a deterministic FULL_SWING vs AI Anchor (with p50 profile so targetReactionMs = 185ms hits core [86, 234])
+    const midWindowProfile = {
+      ...DEFAULT_PRO_PROFILE,
+      anchorReactionMs: { p10: 170, p25: 180, p50: 185, p75: 195, p90: 210 },
+    };
+    const shooterAi = createProAiController(midWindowProfile, 55);
+    let round = createRoundState();
+    let fired = false;
+
+    for (let tick = 0; tick < 40 && !round.finished; tick += 1) {
+      const fire = shooterAi.decideAnchor(round);
+      if (fire) {
+        fired = true;
+      }
+      round = stepRound(
+        round,
+        makeInput({ swing: tick === 0, fire }),
+        FIXED_DT_MS,
+      );
+    }
+
+    expect(fired).toBe(true);
+    expect(round.finished).toBe(true);
+    expect(round.outcome).toBe('HIT');
+    expect(round.winnerRole).toBe('ANCHOR');
+    expect(round.reactionMs).toBeGreaterThanOrEqual(170);
+    expect(round.reactionMs).toBeLessThanOrEqual(234);
   });
 });

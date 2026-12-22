@@ -10,15 +10,22 @@ import {
   SCRAMBLE_DURATION_MS,
   SIGHTLINE_X,
 } from '../engine/constants';
+import {
+  createProAiController,
+  DEFAULT_PRO_PROFILE,
+  type ProAiController,
+} from '../engine/proAi';
 import { createReplayBuffer, type ReplayBuffer } from '../engine/replayBuffer';
 import { advanceMatchRound, createMatchState, stepRound } from '../engine/simulation';
 import { loadBoothStats, saveMutePreference } from '../engine/storage';
 import type {
+  GameMode,
   InputFrame,
   MatchPhase,
   MatchState,
   PlayerId,
   PlayerMatchStats,
+  ProTimingProfile,
   ReplayFrame,
   Role,
   RoundOutcome,
@@ -35,6 +42,7 @@ import {
 const ROUND_END_FLASH_MS = 900;
 
 interface UiSnapshot {
+  mode: GameMode;
   phase: MatchPhase;
   roundNumber: number;
   winTarget: number;
@@ -52,6 +60,7 @@ interface UiSnapshot {
 
 function snapshotFromMatch(match: MatchState): UiSnapshot {
   return {
+    mode: match.config.mode,
     phase: match.phase,
     roundNumber: match.roundNumber,
     winTarget: match.winTarget,
@@ -69,6 +78,10 @@ function snapshotFromMatch(match: MatchState): UiSnapshot {
     reactionMs: match.round.reactionMs,
     missDistancePx: match.round.missDistancePx,
   };
+}
+
+function resolveActiveProProfile(): ProTimingProfile {
+  return loadBoothStats().liveProProfile ?? DEFAULT_PRO_PROFILE;
 }
 
 function createInitialTitleMatch(): MatchState {
@@ -153,6 +166,7 @@ export default function GameView() {
   const matchRef = useRef<MatchState>(createInitialTitleMatch());
   const effectsRef = useRef<EffectsState>(createEffectsState());
   const replayBufferRef = useRef<ReplayBuffer>(createReplayBuffer(REPLAY_BUFFER_CAPACITY));
+  const proAiRef = useRef<ProAiController | null>(null);
   const killcamSliceRef = useRef<ReplayFrame[]>([]);
   const killcamElapsedRef = useRef<number>(0);
   const lastWarningBucketRef = useRef<number>(6);
@@ -164,6 +178,10 @@ export default function GameView() {
   });
 
   const [muted, setMuted] = useState<boolean>(() => loadBoothStats().muted);
+  const [selectedMode, setSelectedMode] = useState<GameMode>('2P_DUEL');
+  const [activeProfile, setActiveProfile] = useState<ProTimingProfile>(() =>
+    resolveActiveProProfile(),
+  );
   const synthRef = useRef<SynthAudio | null>(null);
   if (synthRef.current === null) {
     synthRef.current = createSynthAudio(muted);
@@ -199,19 +217,33 @@ export default function GameView() {
     });
   }, []);
 
-  const startDuel = useCallback(() => {
-    synthRef.current?.unlock();
-    const fresh = createMatchState({
-      mode: '2P_DUEL',
-      blitz: false,
-      seed: Date.now() & 0x7fffffff,
-    });
-    matchRef.current = fresh;
-    effectsRef.current = createEffectsState();
-    resetReplayState();
-    clearPendingInput();
-    syncUi();
-  }, [clearPendingInput, resetReplayState, syncUi]);
+  const startMatch = useCallback(
+    (modeOverride?: GameMode) => {
+      synthRef.current?.unlock();
+      const targetMode = modeOverride ?? selectedMode;
+      const profile = resolveActiveProProfile();
+      setActiveProfile(profile);
+      setSelectedMode(targetMode);
+
+      const seed = Date.now() & 0x7fffffff;
+      const fresh = createMatchState({
+        mode: targetMode,
+        blitz: false,
+        seed,
+        proProfileTag: targetMode === '1P_PRO_AI' ? profile.tag : undefined,
+      });
+
+      proAiRef.current =
+        targetMode === '1P_PRO_AI' ? createProAiController(profile, seed) : null;
+
+      matchRef.current = fresh;
+      effectsRef.current = createEffectsState();
+      resetReplayState();
+      clearPendingInput();
+      syncUi();
+    },
+    [clearPendingInput, resetReplayState, selectedMode, syncUi],
+  );
 
   const advanceFromRoundEnd = useCallback(() => {
     const current = matchRef.current;
@@ -232,11 +264,13 @@ export default function GameView() {
   }, [advanceFromRoundEnd]);
 
   const handleRematch = useCallback(() => {
-    startDuel();
-  }, [startDuel]);
+    startMatch(matchRef.current.config.mode === '1P_PRO_AI' ? '1P_PRO_AI' : '2P_DUEL');
+  }, [startMatch]);
 
   const handleReturnToTitle = useCallback(() => {
     synthRef.current?.unlock();
+    setActiveProfile(resolveActiveProProfile());
+    proAiRef.current = null;
     matchRef.current = createInitialTitleMatch();
     effectsRef.current = createEffectsState();
     resetReplayState();
@@ -246,8 +280,18 @@ export default function GameView() {
 
   const triggerAction = useCallback((action: keyof InputFrame) => {
     synthRef.current?.unlock();
-    if (matchRef.current.phase !== 'ACTIVE') {
+    const match = matchRef.current;
+    if (match.phase !== 'ACTIVE') {
       return;
+    }
+    if (match.config.mode === '1P_PRO_AI') {
+      const humanIsAnchor = match.p1Role === 'ANCHOR';
+      if (action === 'fire' && !humanIsAnchor) {
+        return;
+      }
+      if (action !== 'fire' && humanIsAnchor) {
+        return;
+      }
     }
     pendingInputRef.current[action] = true;
   }, []);
@@ -307,9 +351,19 @@ export default function GameView() {
       }
 
       if (phase === 'TITLE') {
+        if (code === 'Digit1') {
+          e.preventDefault();
+          setSelectedMode('2P_DUEL');
+          return;
+        }
+        if (code === 'Digit2') {
+          e.preventDefault();
+          setSelectedMode('1P_PRO_AI');
+          return;
+        }
         if (code === 'Space' || code === 'Enter') {
           e.preventDefault();
-          startDuel();
+          startMatch();
         }
         return;
       }
@@ -344,15 +398,26 @@ export default function GameView() {
       }
 
       if (phase === 'ACTIVE') {
+        const isSinglePlayer = matchRef.current.config.mode === '1P_PRO_AI';
+        const p1Role = matchRef.current.p1Role;
+
         if (code === 'KeyA' || code === 'KeyJ') {
-          pendingInputRef.current.jiggle = true;
+          if (!isSinglePlayer || p1Role === 'RUNNER') {
+            pendingInputRef.current.jiggle = true;
+          }
         } else if (code === 'KeyS' || code === 'KeyK') {
-          pendingInputRef.current.decoy = true;
+          if (!isSinglePlayer || p1Role === 'RUNNER') {
+            pendingInputRef.current.decoy = true;
+          }
         } else if (code === 'KeyD' || code === 'KeyL') {
-          pendingInputRef.current.swing = true;
+          if (!isSinglePlayer || p1Role === 'RUNNER') {
+            pendingInputRef.current.swing = true;
+          }
         } else if (code === 'Space') {
           e.preventDefault();
-          pendingInputRef.current.fire = true;
+          if (!isSinglePlayer || p1Role === 'ANCHOR') {
+            pendingInputRef.current.fire = true;
+          }
         }
       }
     };
@@ -364,7 +429,7 @@ export default function GameView() {
     handleNextRound,
     handleRematch,
     resetReplayState,
-    startDuel,
+    startMatch,
     syncUi,
     toggleMute,
   ]);
@@ -416,7 +481,7 @@ export default function GameView() {
         accumulator -= FIXED_DT_MS;
 
         if (match.phase === 'ACTIVE' && !match.round.finished) {
-          const input: InputFrame = {
+          const rawInput: InputFrame = {
             jiggle: pendingInputRef.current.jiggle,
             decoy: pendingInputRef.current.decoy,
             swing: pendingInputRef.current.swing,
@@ -426,6 +491,28 @@ export default function GameView() {
           pendingInputRef.current.decoy = false;
           pendingInputRef.current.swing = false;
           pendingInputRef.current.fire = false;
+
+          let input: InputFrame = rawInput;
+          if (match.config.mode === '1P_PRO_AI' && proAiRef.current) {
+            const ai = proAiRef.current;
+            if (match.p1Role === 'ANCHOR') {
+              const aiRunner = ai.decideRunner(match.round, match.roundNumber);
+              input = {
+                jiggle: aiRunner.jiggle,
+                decoy: aiRunner.decoy,
+                swing: aiRunner.swing,
+                fire: rawInput.fire,
+              };
+            } else {
+              const aiFire = ai.decideAnchor(match.round);
+              input = {
+                jiggle: rawInput.jiggle,
+                decoy: rawInput.decoy,
+                swing: rawInput.swing,
+                fire: aiFire,
+              };
+            }
+          }
 
           const prevRound = match.round;
           const nextRound = stepRound(prevRound, input, FIXED_DT_MS);
@@ -563,28 +650,54 @@ export default function GameView() {
     ui.missDistancePx,
   );
 
+  const isSinglePlayer = ui.mode === '1P_PRO_AI';
+  const p1Display = isSinglePlayer ? 'YOU' : 'P1';
+  const p2Display = isSinglePlayer ? 'PRO AI' : 'P2';
+  const runnerTouchLocked = isSinglePlayer && ui.p1Role !== 'RUNNER';
+  const anchorTouchLocked = isSinglePlayer && ui.p1Role !== 'ANCHOR';
+  const p1BestMs = ui.stats.P1.fastestReactionMs;
+  const proBenchmarkMs = Math.round(activeProfile.anchorReactionMs.p50);
+
   return (
     <div className="h-screen w-screen overflow-hidden bg-[#070B14] text-slate-100 flex flex-col select-none">
       {/* Compact Top Bar */}
-      <header className="flex items-center justify-between border-b border-cyan-500/20 px-4 py-2 shrink-0">
+      <header className="flex items-center justify-between border-b border-cyan-500/20 px-4 py-2 shrink-0 gap-2">
         <div className="flex items-center gap-2.5">
           <span className="h-2.5 w-2.5 rounded-full bg-[#00AEEF] shadow-[0_0_10px_#00AEEF]" />
           <h1 className="text-lg sm:text-xl font-black tracking-[0.22em] text-white">
             SHUTTERBLINK
           </h1>
-          <span className="hidden sm:inline-block rounded border border-cyan-500/30 bg-cyan-950/40 px-2 py-0.5 text-[10px] font-mono uppercase tracking-widest text-cyan-300">
-            2P Duel
+          <span className="hidden xl:inline-block rounded border border-cyan-500/30 bg-cyan-950/40 px-2 py-0.5 text-[10px] font-mono uppercase tracking-widest text-cyan-300">
+            {isSinglePlayer ? '1P vs Pro AI' : '2P Duel'}
           </span>
         </div>
 
-        <div className="flex items-center gap-2.5 sm:gap-4 text-xs font-mono">
+        <div className="flex items-center gap-2 sm:gap-3 text-xs font-mono">
+          {isSinglePlayer && ui.phase !== 'TITLE' && (
+            <div className="hidden md:flex items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-950/40 px-2.5 py-1 text-[11px] text-sky-200">
+              <span>
+                YOUR BEST:{' '}
+                <strong className="text-[#00F0FF]">
+                  {p1BestMs !== null ? `${p1BestMs}ms` : '--'}
+                </strong>
+              </span>
+              <span className="text-slate-600">|</span>
+              <span>
+                PRO BENCHMARK:{' '}
+                <strong className="text-amber-300">{proBenchmarkMs}ms</strong>
+              </span>
+            </div>
+          )}
+
           <div className="flex items-center gap-2 rounded-lg border border-cyan-500/30 bg-[#0A1120] px-2.5 py-1">
             <span className="text-slate-300">
-              P1 <strong className="text-[#00AEEF]">{ui.stats.P1.roundsWon}</strong>
+              {p1Display}{' '}
+              <strong className="text-[#00AEEF]">{ui.stats.P1.roundsWon}</strong>
             </span>
             <span className="text-slate-500">-</span>
             <span className="text-slate-300">
-              <strong className="text-[#00F0FF]">{ui.stats.P2.roundsWon}</strong> P2
+              <strong className="text-[#00F0FF]">{ui.stats.P2.roundsWon}</strong>{' '}
+              {p2Display}
             </span>
             <span className="hidden md:inline-block text-slate-600">|</span>
             <span className="hidden md:inline-block text-slate-400">
@@ -624,38 +737,92 @@ export default function GameView() {
         {/* Title Overlay */}
         {ui.phase === 'TITLE' && (
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/82 backdrop-blur-sm px-4">
-            <div className="w-full max-w-xl rounded-2xl border border-cyan-500/40 bg-[#0A1120]/95 p-6 sm:p-8 text-center shadow-[0_0_60px_rgba(0,174,239,0.2)]">
-              <p className="text-xs font-mono uppercase tracking-[0.28em] text-[#00AEEF] mb-2">
+            <div className="w-full max-w-2xl rounded-2xl border border-cyan-500/40 bg-[#0A1120]/95 p-5 sm:p-7 text-center shadow-[0_0_60px_rgba(0,174,239,0.2)]">
+              <p className="text-xs font-mono uppercase tracking-[0.28em] text-[#00AEEF] mb-1.5">
                 One Bullet · Zero Second Chances
               </p>
-              <h2 className="text-3xl sm:text-5xl font-black tracking-[0.14em] text-white mb-3">
+              <h2 className="text-3xl sm:text-5xl font-black tracking-[0.14em] text-white mb-2.5">
                 SHUTTERBLINK
               </h2>
-              <p className="text-sm sm:text-base text-slate-300 leading-relaxed mb-6">
+              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed mb-5 max-w-lg mx-auto">
                 Anchor holds the Shutter Gap with a single Rail-Beam charge. Runner
                 bluffs with Jiggle Bait and Holo-Decoy, then sprints on Full Swing.
               </p>
 
-              <div className="grid grid-cols-2 gap-3 text-left text-xs font-mono mb-6">
-                <div className="rounded-lg border border-sky-500/30 bg-slate-900/70 p-3">
-                  <div className="text-[#00AEEF] font-bold mb-1">ANCHOR</div>
+              {/* Mode Selector */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4 text-left">
+                <button
+                  type="button"
+                  onClick={() => setSelectedMode('2P_DUEL')}
+                  className={`cursor-pointer rounded-xl border p-3.5 transition ${
+                    selectedMode === '2P_DUEL'
+                      ? 'border-[#00F0FF] bg-cyan-950/45 shadow-[0_0_20px_rgba(0,240,255,0.18)]'
+                      : 'border-slate-700/80 bg-slate-900/60 hover:border-slate-500'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="font-mono text-xs font-black tracking-wider text-[#00F0FF]">
+                      [1] 2P DUEL (BOOTH)
+                    </span>
+                    {selectedMode === '2P_DUEL' && (
+                      <span className="rounded bg-[#00F0FF]/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#00F0FF]">
+                        SELECTED
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-300">
+                    Head-to-head local duel on one keyboard or touch booth.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedMode('1P_PRO_AI')}
+                  className={`cursor-pointer rounded-xl border p-3.5 transition ${
+                    selectedMode === '1P_PRO_AI'
+                      ? 'border-[#00AEEF] bg-sky-950/45 shadow-[0_0_20px_rgba(0,174,239,0.22)]'
+                      : 'border-slate-700/80 bg-slate-900/60 hover:border-slate-500'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="font-mono text-xs font-black tracking-wider text-[#00AEEF]">
+                      [2] 1P VS PRO AI
+                    </span>
+                    {selectedMode === '1P_PRO_AI' && (
+                      <span className="rounded bg-[#00AEEF]/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#00AEEF]">
+                        SELECTED
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-300">
+                    Profile: <strong className="text-amber-300">{activeProfile.tag}</strong> (p50{' '}
+                    {Math.round(activeProfile.anchorReactionMs.p50)}ms)
+                  </p>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 text-left text-xs font-mono mb-5">
+                <div className="rounded-lg border border-sky-500/30 bg-slate-900/70 p-2.5">
+                  <div className="text-[#00AEEF] font-bold mb-0.5">ANCHOR</div>
                   <div className="text-slate-300">[SPACE] Fire 1 Rail-Beam</div>
                 </div>
-                <div className="rounded-lg border border-cyan-400/30 bg-slate-900/70 p-3">
-                  <div className="text-[#00F0FF] font-bold mb-1">RUNNER</div>
+                <div className="rounded-lg border border-cyan-400/30 bg-slate-900/70 p-2.5">
+                  <div className="text-[#00F0FF] font-bold mb-0.5">RUNNER</div>
                   <div className="text-slate-300">[A/J] Jiggle · [S/K] Holo · [D/L] Swing</div>
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={startDuel}
-                className="w-full sm:w-auto cursor-pointer rounded-xl bg-[#00AEEF] hover:bg-[#33C4FF] active:scale-[0.99] px-8 py-3.5 text-sm sm:text-base font-black tracking-[0.15em] text-[#040812] shadow-[0_0_24px_rgba(0,174,239,0.45)] transition"
-              >
-                PLAY 2P DUEL
-              </button>
-              <p className="mt-3 text-xs font-mono text-slate-400">
-                Press [SPACE] or [ENTER] to start
+              <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => startMatch()}
+                  className="w-full sm:w-auto cursor-pointer rounded-xl bg-[#00AEEF] hover:bg-[#33C4FF] active:scale-[0.99] px-8 py-3 text-sm sm:text-base font-black tracking-[0.15em] text-[#040812] shadow-[0_0_24px_rgba(0,174,239,0.45)] transition"
+                >
+                  {selectedMode === '1P_PRO_AI' ? 'PLAY 1P VS PRO AI' : 'PLAY 2P DUEL'}
+                </button>
+              </div>
+              <p className="mt-2.5 text-xs font-mono text-slate-400">
+                Press [1] / [2] to switch mode · [SPACE] or [ENTER] to start
               </p>
             </div>
           </div>
@@ -671,7 +838,8 @@ export default function GameView() {
                 </div>
               ) : (
                 <p className="text-xs font-mono uppercase tracking-[0.26em] text-[#00AEEF] mb-1">
-                  ROUND {ui.roundNumber} · P1 {ui.stats.P1.roundsWon} - {ui.stats.P2.roundsWon} P2
+                  ROUND {ui.roundNumber} · {p1Display} {ui.stats.P1.roundsWon} -{' '}
+                  {ui.stats.P2.roundsWon} {p2Display}
                 </p>
               )}
               <h2 className="text-3xl sm:text-4xl font-black tracking-wider text-white mb-4">
@@ -686,10 +854,10 @@ export default function GameView() {
                   }`}
                 >
                   <div className="text-[11px] uppercase tracking-widest opacity-80 mb-0.5">
-                    PLAYER 1
+                    {isSinglePlayer ? 'YOU (P1)' : 'PLAYER 1'}
                   </div>
                   <div className="text-base font-black">
-                    P1 -&gt; {ui.p1Role}{' '}
+                    {isSinglePlayer ? 'YOU' : 'P1'} -&gt; {ui.p1Role}{' '}
                     <span className="text-xs font-bold opacity-90">
                       {ui.p1Role === 'ANCHOR' ? '[SPACE]' : '[A/S/D]'}
                     </span>
@@ -703,12 +871,16 @@ export default function GameView() {
                   }`}
                 >
                   <div className="text-[11px] uppercase tracking-widest opacity-80 mb-0.5">
-                    PLAYER 2
+                    {isSinglePlayer ? 'PRO AI (P2)' : 'PLAYER 2'}
                   </div>
                   <div className="text-base font-black">
-                    P2 -&gt; {ui.p2Role}{' '}
+                    {isSinglePlayer ? 'PRO AI' : 'P2'} -&gt; {ui.p2Role}{' '}
                     <span className="text-xs font-bold opacity-90">
-                      {ui.p2Role === 'ANCHOR' ? '[SPACE]' : '[J/K/L]'}
+                      {isSinglePlayer
+                        ? '[BOT]'
+                        : ui.p2Role === 'ANCHOR'
+                          ? '[SPACE]'
+                          : '[J/K/L]'}
                     </span>
                   </div>
                 </div>
@@ -735,7 +907,7 @@ export default function GameView() {
               </p>
               {roundWinnerPlayer && ui.roundWinnerRole && (
                 <p className="text-xs font-mono uppercase tracking-widest text-slate-400 mb-5">
-                  {roundWinnerPlayer} ({ui.roundWinnerRole}) TAKES ROUND {ui.roundNumber}
+                  {roundWinnerPlayer === 'P1' ? p1Display : p2Display} ({ui.roundWinnerRole}) TAKES ROUND {ui.roundNumber}
                 </p>
               )}
 
@@ -755,20 +927,44 @@ export default function GameView() {
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/82 backdrop-blur-sm px-4">
             <div className="w-full max-w-xl rounded-2xl border border-[#00F0FF]/55 bg-[#0A1120]/95 p-6 text-center shadow-[0_0_55px_rgba(0,240,255,0.28)]">
               <div className="inline-block rounded-full border border-[#00F0FF]/40 bg-cyan-950/50 px-3.5 py-1 text-xs font-mono font-bold uppercase tracking-[0.24em] text-[#00F0FF] mb-2">
-                {ui.winnerPlayer === 'P1' ? 'PLAYER 1 WINS' : 'PLAYER 2 WINS'}
+                {isSinglePlayer
+                  ? ui.winnerPlayer === 'P1'
+                    ? 'YOU WIN'
+                    : 'PRO AI WINS'
+                  : ui.winnerPlayer === 'P1'
+                    ? 'PLAYER 1 WINS'
+                    : 'PLAYER 2 WINS'}
               </div>
               <h2 className="text-3xl sm:text-4xl font-black text-white mb-1">
                 FINAL SCORE: {ui.stats.P1.roundsWon} - {ui.stats.P2.roundsWon}
               </h2>
-              <p className="text-xs font-mono text-slate-400 mb-5">
+              <p className="text-xs font-mono text-slate-400 mb-4">
                 First to {ui.winTarget} · {ui.roundNumber} Rounds Played
               </p>
+
+              {isSinglePlayer && (
+                <div className="mb-4 rounded-lg border border-sky-500/35 bg-sky-950/35 px-3 py-2 text-xs font-mono text-sky-200">
+                  YOUR BEST:{' '}
+                  <strong className="text-[#00F0FF]">
+                    {p1BestMs !== null ? `${p1BestMs}ms` : '--'}
+                  </strong>{' '}
+                  | PRO BENCHMARK:{' '}
+                  <strong className="text-amber-300">{proBenchmarkMs}ms</strong>
+                </div>
+              )}
 
               {/* Per-Player Stat Breakdown */}
               <div className="grid grid-cols-2 gap-3 text-left text-xs font-mono mb-6">
                 {(['P1', 'P2'] as const).map((pid) => {
                   const s = ui.stats[pid];
                   const isWinner = ui.winnerPlayer === pid;
+                  const titleLabel = isSinglePlayer
+                    ? pid === 'P1'
+                      ? 'YOU (P1)'
+                      : 'PRO AI (P2)'
+                    : pid === 'P1'
+                      ? 'PLAYER 1'
+                      : 'PLAYER 2';
                   return (
                     <div
                       key={pid}
@@ -780,7 +976,7 @@ export default function GameView() {
                     >
                       <div className="flex items-center justify-between mb-2">
                         <span className="font-black text-sm text-white">
-                          {pid === 'P1' ? 'PLAYER 1' : 'PLAYER 2'}
+                          {titleLabel}
                         </span>
                         <span
                           className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
@@ -847,35 +1043,50 @@ export default function GameView() {
           {/* Runner Touch Pads */}
           <div className="flex items-center gap-1.5 sm:gap-2.5 flex-1">
             <span className="hidden md:inline-block text-[10px] font-mono uppercase tracking-wider text-cyan-300/80 mr-1">
-              {runnerPlayer} RUNNER
+              {runnerPlayer === 'P1' ? p1Display : p2Display} RUNNER
             </span>
             <button
               type="button"
+              disabled={runnerTouchLocked}
               onPointerDown={(e) => {
                 e.preventDefault();
                 triggerAction('jiggle');
               }}
-              className="flex-1 sm:flex-initial cursor-pointer rounded-lg border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 active:bg-amber-500/40 px-3 sm:px-4 py-2.5 text-xs sm:text-sm font-black tracking-wider text-amber-300 touch-manipulation"
+              className={`flex-1 sm:flex-initial rounded-lg border px-3 sm:px-4 py-2.5 text-xs sm:text-sm font-black tracking-wider touch-manipulation ${
+                runnerTouchLocked
+                  ? 'cursor-not-allowed border-slate-700/60 bg-slate-900/40 text-slate-500 opacity-45'
+                  : 'cursor-pointer border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 active:bg-amber-500/40 text-amber-300'
+              }`}
             >
               JIGGLE <span className="opacity-70 font-mono text-[10px]">[A]</span>
             </button>
             <button
               type="button"
+              disabled={runnerTouchLocked}
               onPointerDown={(e) => {
                 e.preventDefault();
                 triggerAction('decoy');
               }}
-              className="flex-1 sm:flex-initial cursor-pointer rounded-lg border border-fuchsia-400/50 bg-fuchsia-500/15 hover:bg-fuchsia-500/25 active:bg-fuchsia-500/40 px-3 sm:px-4 py-2.5 text-xs sm:text-sm font-black tracking-wider text-fuchsia-300 touch-manipulation"
+              className={`flex-1 sm:flex-initial rounded-lg border px-3 sm:px-4 py-2.5 text-xs sm:text-sm font-black tracking-wider touch-manipulation ${
+                runnerTouchLocked
+                  ? 'cursor-not-allowed border-slate-700/60 bg-slate-900/40 text-slate-500 opacity-45'
+                  : 'cursor-pointer border-fuchsia-400/50 bg-fuchsia-500/15 hover:bg-fuchsia-500/25 active:bg-fuchsia-500/40 text-fuchsia-300'
+              }`}
             >
               HOLO <span className="opacity-70 font-mono text-[10px]">[S]</span>
             </button>
             <button
               type="button"
+              disabled={runnerTouchLocked}
               onPointerDown={(e) => {
                 e.preventDefault();
                 triggerAction('swing');
               }}
-              className="flex-1 sm:flex-initial cursor-pointer rounded-lg border border-cyan-400/50 bg-cyan-500/15 hover:bg-cyan-500/25 active:bg-cyan-500/40 px-3 sm:px-4 py-2.5 text-xs sm:text-sm font-black tracking-wider text-cyan-200 touch-manipulation"
+              className={`flex-1 sm:flex-initial rounded-lg border px-3 sm:px-4 py-2.5 text-xs sm:text-sm font-black tracking-wider touch-manipulation ${
+                runnerTouchLocked
+                  ? 'cursor-not-allowed border-slate-700/60 bg-slate-900/40 text-slate-500 opacity-45'
+                  : 'cursor-pointer border-cyan-400/50 bg-cyan-500/15 hover:bg-cyan-500/25 active:bg-cyan-500/40 text-cyan-200'
+              }`}
             >
               SWING <span className="opacity-70 font-mono text-[10px]">[D]</span>
             </button>
@@ -884,15 +1095,20 @@ export default function GameView() {
           {/* Anchor Fire Pad */}
           <div className="flex items-center gap-2 shrink-0">
             <span className="hidden md:inline-block text-[10px] font-mono uppercase tracking-wider text-sky-300/80">
-              {anchorPlayer} ANCHOR
+              {anchorPlayer === 'P1' ? p1Display : p2Display} ANCHOR
             </span>
             <button
               type="button"
+              disabled={anchorTouchLocked}
               onPointerDown={(e) => {
                 e.preventDefault();
                 triggerAction('fire');
               }}
-              className="cursor-pointer rounded-lg border border-[#00AEEF]/70 bg-[#00AEEF]/25 hover:bg-[#00AEEF]/35 active:bg-[#00AEEF]/55 px-5 sm:px-8 py-2.5 text-xs sm:text-sm font-black tracking-widest text-white shadow-[0_0_16px_rgba(0,174,239,0.28)] touch-manipulation"
+              className={`rounded-lg border px-5 sm:px-8 py-2.5 text-xs sm:text-sm font-black tracking-widest touch-manipulation ${
+                anchorTouchLocked
+                  ? 'cursor-not-allowed border-slate-700/60 bg-slate-900/40 text-slate-500 opacity-45'
+                  : 'cursor-pointer border-[#00AEEF]/70 bg-[#00AEEF]/25 hover:bg-[#00AEEF]/35 active:bg-[#00AEEF]/55 text-white shadow-[0_0_16px_rgba(0,174,239,0.28)]'
+              }`}
             >
               FIRE <span className="opacity-75 font-mono text-[10px]">[SPACE]</span>
             </button>

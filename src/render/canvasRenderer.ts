@@ -637,14 +637,23 @@ function drawHud(
   const cardH = compact ? 64 : 72;
   const sidePad = compact ? 22 : 34;
 
+  const p1Label = match.config.mode === '1P_PRO_AI' ? 'YOU' : 'P1';
+  const p2Label =
+    match.config.mode === '1P_PRO_AI'
+      ? 'PRO AI'
+      : match.config.mode === 'ATTRACT_BOT'
+        ? 'BOT 2'
+        : 'P2';
+
   const players: Array<{
     id: 'P1' | 'P2';
+    label: string;
     role: 'ANCHOR' | 'RUNNER';
     x: number;
     alignRight: boolean;
   }> = [
-    { id: 'P1', role: match.p1Role, x: sidePad, alignRight: false },
-    { id: 'P2', role: match.p2Role, x: width - sidePad - cardW, alignRight: true },
+    { id: 'P1', label: p1Label, role: match.p1Role, x: sidePad, alignRight: false },
+    { id: 'P2', label: p2Label, role: match.p2Role, x: width - sidePad - cardW, alignRight: true },
   ];
 
   for (const p of players) {
@@ -661,7 +670,7 @@ function drawHud(
     ctx.textAlign = p.alignRight ? 'right' : 'left';
     ctx.font = `800 ${compact ? 14 : 16}px ui-sans-serif, system-ui, sans-serif`;
     ctx.fillStyle = accent;
-    ctx.fillText(`${p.id}: ${p.role}`, textX, topY + 10);
+    ctx.fillText(`${p.label}: ${p.role}`, textX, topY + 10);
 
     // Win pips
     const wins = match.stats[p.id].roundsWon;
