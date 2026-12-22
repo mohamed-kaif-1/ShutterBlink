@@ -1,0 +1,37 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-offline/
+coverage/
+.vite/
+
+# Python ETL local caches
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Raw GRID data (STRICTLY NEVER COMMIT)
+*.zst
+*.jsonl
+*.jsonl.zst
+data_raw/
+grid_data/
+meta/*.csv
+
+# Local OS & editor noise
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.local
+
+# JetBrains IDE: ignore user-local state, KEEP portable runConfigurations & inspectionProfiles
+.idea/*
+!.idea/runConfigurations/
+!.idea/inspectionProfiles/
+
+# Build kit & Playwright outputs
+shutterblink-build-kit.zip
+playwright-report/
+test-results/
