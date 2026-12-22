@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createSynthAudio, type SynthAudio } from '../audio/synthAudio';
 import {
+  buildCapturedProProfile,
+  createProCaptureSession,
+  recordRoundAction,
+  recordRoundResult,
+  type ProCaptureSession,
+} from '../booth/proCapture';
+import {
   FIXED_DT_MS,
   KILLCAM_DURATION_MS,
   KILLCAM_POST_FRAMES,
@@ -17,7 +24,11 @@ import {
 } from '../engine/proAi';
 import { createReplayBuffer, type ReplayBuffer } from '../engine/replayBuffer';
 import { advanceMatchRound, createMatchState, stepRound } from '../engine/simulation';
-import { loadBoothStats, saveMutePreference } from '../engine/storage';
+import {
+  loadBoothStats,
+  saveLiveProProfile,
+  saveMutePreference,
+} from '../engine/storage';
 import type {
   GameMode,
   InputFrame,
@@ -167,6 +178,8 @@ export default function GameView() {
   const effectsRef = useRef<EffectsState>(createEffectsState());
   const replayBufferRef = useRef<ReplayBuffer>(createReplayBuffer(REPLAY_BUFFER_CAPACITY));
   const proAiRef = useRef<ProAiController | null>(null);
+  const captureSessionRef = useRef<ProCaptureSession | null>(null);
+  const showCaptureModalRef = useRef<boolean>(false);
   const killcamSliceRef = useRef<ReplayFrame[]>([]);
   const killcamElapsedRef = useRef<number>(0);
   const lastWarningBucketRef = useRef<number>(6);
@@ -182,6 +195,12 @@ export default function GameView() {
   const [activeProfile, setActiveProfile] = useState<ProTimingProfile>(() =>
     resolveActiveProProfile(),
   );
+  const [showCaptureModal, setShowCaptureModal] = useState<boolean>(false);
+  const [captureTagInput, setCaptureTagInput] = useState<string>('C9 GUEST PRO');
+  const [isCaptureRun, setIsCaptureRun] = useState<boolean>(false);
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+
+  showCaptureModalRef.current = showCaptureModal;
   const synthRef = useRef<SynthAudio | null>(null);
   if (synthRef.current === null) {
     synthRef.current = createSynthAudio(muted);
@@ -224,6 +243,9 @@ export default function GameView() {
       const profile = resolveActiveProProfile();
       setActiveProfile(profile);
       setSelectedMode(targetMode);
+      setCaptureNotice(null);
+      setIsCaptureRun(false);
+      captureSessionRef.current = null;
 
       const seed = Date.now() & 0x7fffffff;
       const fresh = createMatchState({
@@ -245,11 +267,73 @@ export default function GameView() {
     [clearPendingInput, resetReplayState, selectedMode, syncUi],
   );
 
+  const startCaptureSession = useCallback(() => {
+    synthRef.current?.unlock();
+    const session = createProCaptureSession(captureTagInput, 3);
+    captureSessionRef.current = session;
+    setShowCaptureModal(false);
+    setCaptureNotice(null);
+    setIsCaptureRun(true);
+    setSelectedMode('1P_PRO_AI');
+
+    const seed = Date.now() & 0x7fffffff;
+    const fresh = createMatchState({
+      mode: '1P_PRO_AI',
+      blitz: false,
+      seed,
+      proProfileTag: DEFAULT_PRO_PROFILE.tag,
+    });
+    proAiRef.current = createProAiController(DEFAULT_PRO_PROFILE, seed);
+
+    matchRef.current = fresh;
+    effectsRef.current = createEffectsState();
+    resetReplayState();
+    clearPendingInput();
+    syncUi();
+  }, [captureTagInput, clearPendingInput, resetReplayState, syncUi]);
+
+  const handleResetProCurve = useCallback(() => {
+    synthRef.current?.unlock();
+    saveLiveProProfile(null);
+    setActiveProfile(DEFAULT_PRO_PROFILE);
+    setCaptureNotice('RESET TO DEFAULT PRO CURVE');
+  }, []);
+
   const advanceFromRoundEnd = useCallback(() => {
     const current = matchRef.current;
     if (current.phase !== 'ROUND_END' && current.phase !== 'KILLCAM') {
       return;
     }
+
+    const captureSession = captureSessionRef.current;
+    if (
+      captureSession &&
+      captureSession.completedRounds >= captureSession.targetRounds
+    ) {
+      const builtProfile = buildCapturedProProfile(
+        captureSession.tag,
+        captureSession.samples,
+      );
+      const savedStats = saveLiveProProfile(builtProfile);
+      const savedProfile = savedStats.liveProProfile ?? builtProfile;
+
+      captureSessionRef.current = null;
+      proAiRef.current = null;
+      setIsCaptureRun(false);
+      setActiveProfile(savedProfile);
+      setSelectedMode('1P_PRO_AI');
+      setCaptureNotice(
+        `LIVE PRO GHOST SAVED — ${savedProfile.tag} (p50 ${Math.round(savedProfile.anchorReactionMs.p50)}ms)`,
+      );
+
+      matchRef.current = createInitialTitleMatch();
+      effectsRef.current = createEffectsState();
+      resetReplayState();
+      clearPendingInput();
+      syncUi();
+      return;
+    }
+
     const next = advanceMatchRound(current);
     matchRef.current = next;
     effectsRef.current = createEffectsState();
@@ -271,6 +355,8 @@ export default function GameView() {
     synthRef.current?.unlock();
     setActiveProfile(resolveActiveProProfile());
     proAiRef.current = null;
+    captureSessionRef.current = null;
+    setIsCaptureRun(false);
     matchRef.current = createInitialTitleMatch();
     effectsRef.current = createEffectsState();
     resetReplayState();
@@ -332,6 +418,15 @@ export default function GameView() {
       if (e.repeat) {
         return;
       }
+
+      if (showCaptureModalRef.current) {
+        if (e.key === 'Escape' || e.code === 'Escape') {
+          e.preventDefault();
+          setShowCaptureModal(false);
+        }
+        return;
+      }
+
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement
@@ -343,6 +438,17 @@ export default function GameView() {
 
       const phase = matchRef.current.phase;
       const code = e.code;
+
+      if (
+        phase === 'TITLE' &&
+        e.ctrlKey &&
+        e.shiftKey &&
+        e.key.toLowerCase() === 'p'
+      ) {
+        e.preventDefault();
+        setShowCaptureModal(true);
+        return;
+      }
 
       if (code === 'KeyM') {
         e.preventDefault();
@@ -518,6 +624,25 @@ export default function GameView() {
           const nextRound = stepRound(prevRound, input, FIXED_DT_MS);
           match.round = nextRound;
 
+          const activeCapture = captureSessionRef.current;
+          if (activeCapture && match.p1Role === 'RUNNER') {
+            if (
+              prevRound.runnerAction !== 'JIGGLE_BAIT' &&
+              nextRound.runnerAction === 'JIGGLE_BAIT'
+            ) {
+              recordRoundAction(activeCapture, 'jiggle', prevRound.timeRemainingMs);
+            }
+            if (!prevRound.decoyActive && nextRound.decoyActive) {
+              recordRoundAction(activeCapture, 'decoy', prevRound.timeRemainingMs);
+            }
+            if (
+              prevRound.runnerAction !== 'FULL_SWING' &&
+              nextRound.runnerAction === 'FULL_SWING'
+            ) {
+              recordRoundAction(activeCapture, 'swing', prevRound.timeRemainingMs);
+            }
+          }
+
           if (
             prevRound.runnerAction !== 'JIGGLE_BAIT' &&
             nextRound.runnerAction === 'JIGGLE_BAIT'
@@ -566,6 +691,13 @@ export default function GameView() {
           }
 
           if (nextRound.finished) {
+            if (captureSessionRef.current) {
+              recordRoundResult(
+                captureSessionRef.current,
+                match.p1Role,
+                nextRound,
+              );
+            }
             if (shotFired) {
               killcamSliceRef.current = replayBufferRef.current.extractKillcamSlice(
                 KILLCAM_PRE_FRAMES,
@@ -668,8 +800,17 @@ export default function GameView() {
             SHUTTERBLINK
           </h1>
           <span className="hidden xl:inline-block rounded border border-cyan-500/30 bg-cyan-950/40 px-2 py-0.5 text-[10px] font-mono uppercase tracking-widest text-cyan-300">
-            {isSinglePlayer ? '1P vs Pro AI' : '2P Duel'}
+            {isCaptureRun
+              ? 'Live Pro Capture'
+              : isSinglePlayer
+                ? '1P vs Pro AI'
+                : '2P Duel'}
           </span>
+          {isCaptureRun && ui.phase !== 'TITLE' && (
+            <span className="rounded border border-fuchsia-400/60 bg-fuchsia-950/60 px-2.5 py-0.5 text-[11px] font-mono font-bold tracking-wider text-fuchsia-200">
+              LIVE PRO CAPTURE: ROUND {Math.min(3, ui.roundNumber)}/3
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2 sm:gap-3 text-xs font-mono">
@@ -744,10 +885,16 @@ export default function GameView() {
               <h2 className="text-3xl sm:text-5xl font-black tracking-[0.14em] text-white mb-2.5">
                 SHUTTERBLINK
               </h2>
-              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed mb-5 max-w-lg mx-auto">
+              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed mb-4 max-w-lg mx-auto">
                 Anchor holds the Shutter Gap with a single Rail-Beam charge. Runner
                 bluffs with Jiggle Bait and Holo-Decoy, then sprints on Full Swing.
               </p>
+
+              {captureNotice && (
+                <div className="mb-4 rounded-xl border border-emerald-400/55 bg-emerald-950/50 px-4 py-2 text-xs font-mono font-bold tracking-wider text-emerald-200">
+                  {captureNotice}
+                </div>
+              )}
 
               {/* Mode Selector */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4 text-left">
@@ -784,15 +931,22 @@ export default function GameView() {
                       : 'border-slate-700/80 bg-slate-900/60 hover:border-slate-500'
                   }`}
                 >
-                  <div className="flex items-center justify-between mb-1">
+                  <div className="flex items-center justify-between mb-1 gap-1.5">
                     <span className="font-mono text-xs font-black tracking-wider text-[#00AEEF]">
                       [2] 1P VS PRO AI
                     </span>
-                    {selectedMode === '1P_PRO_AI' && (
-                      <span className="rounded bg-[#00AEEF]/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#00AEEF]">
-                        SELECTED
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1">
+                      {activeProfile.isLiveCapture && (
+                        <span className="rounded bg-fuchsia-500/20 border border-fuchsia-400/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-fuchsia-200">
+                          LIVE PRO GHOST
+                        </span>
+                      )}
+                      {selectedMode === '1P_PRO_AI' && (
+                        <span className="rounded bg-[#00AEEF]/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#00AEEF]">
+                          SELECTED
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <p className="text-xs text-slate-300">
                     Profile: <strong className="text-amber-300">{activeProfile.tag}</strong> (p50{' '}
@@ -822,8 +976,73 @@ export default function GameView() {
                 </button>
               </div>
               <p className="mt-2.5 text-xs font-mono text-slate-400">
-                Press [1] / [2] to switch mode · [SPACE] or [ENTER] to start
+                Press [1] / [2] to switch mode · [SPACE] or [ENTER] to start · [Ctrl+Shift+P] Live Pro Capture
               </p>
+            </div>
+          </div>
+        )}
+
+        {/* Live Pro Capture Modal (Ctrl+Shift+P) */}
+        {showCaptureModal && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Live Pro Capture Mode"
+            className="absolute inset-0 z-30 flex items-center justify-center bg-[#070B14]/88 backdrop-blur-sm px-4"
+          >
+            <div className="w-full max-w-md rounded-2xl border border-fuchsia-400/55 bg-[#0A1120] p-6 shadow-[0_0_55px_rgba(232,121,249,0.24)]">
+              <div className="flex items-center justify-between mb-2">
+                <span className="rounded border border-fuchsia-400/50 bg-fuchsia-950/60 px-2.5 py-0.5 text-[10px] font-mono font-bold uppercase tracking-widest text-fuchsia-200">
+                  BOOTH HOST
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowCaptureModal(false)}
+                  className="cursor-pointer rounded border border-slate-700 px-2 py-0.5 text-[11px] font-mono text-slate-300 hover:bg-slate-800"
+                >
+                  ESC
+                </button>
+              </div>
+              <h2 className="text-xl sm:text-2xl font-black tracking-wide text-white mb-2">
+                LIVE PRO CAPTURE MODE
+              </h2>
+              <p className="text-xs text-slate-300 leading-relaxed mb-4">
+                Record a visiting pro playing 3 rounds against the default Pro AI to
+                calibrate a custom Live Pro Ghost reaction and pacing curve.
+              </p>
+
+              <label
+                htmlFor="pro-capture-tag"
+                className="block text-[11px] font-mono uppercase tracking-wider text-slate-300 mb-1.5"
+              >
+                Pro Display Tag
+              </label>
+              <input
+                id="pro-capture-tag"
+                type="text"
+                maxLength={24}
+                value={captureTagInput}
+                onChange={(e) => setCaptureTagInput(e.target.value)}
+                placeholder="C9 GUEST PRO"
+                className="w-full rounded-lg border border-slate-600 bg-slate-950 px-3 py-2 text-sm font-mono text-white placeholder-slate-500 focus:border-fuchsia-400 focus:outline-none mb-4"
+              />
+
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  onClick={startCaptureSession}
+                  className="w-full cursor-pointer rounded-xl bg-fuchsia-400 hover:bg-fuchsia-300 active:scale-[0.99] px-5 py-2.5 text-sm font-black tracking-wider text-[#070B14] transition"
+                >
+                  START 3-ROUND CAPTURE
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetProCurve}
+                  className="w-full cursor-pointer rounded-xl border border-slate-600 bg-slate-900 hover:bg-slate-800 px-5 py-2 text-xs font-mono font-bold tracking-wider text-slate-200 transition"
+                >
+                  RESET TO DEFAULT PRO CURVE
+                </button>
+              </div>
             </div>
           </div>
         )}
