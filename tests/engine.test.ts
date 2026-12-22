@@ -38,7 +38,15 @@ import {
   EMPTY_INPUT,
   stepRound,
 } from '../src/engine/simulation';
-import type { InputFrame, ReplayFrame, RoundState } from '../src/engine/types';
+import {
+  BOOTH_STATS_STORAGE_KEY,
+  loadBoothStats,
+  saveLiveProProfile,
+  saveMatchResult,
+  saveMutePreference,
+  type StorageLike,
+} from '../src/engine/storage';
+import type { InputFrame, ProTimingProfile, ReplayFrame, RoundState } from '../src/engine/types';
 
 function makeInput(overrides: Partial<InputFrame> = {}): InputFrame {
   return { ...EMPTY_INPUT, ...overrides };
@@ -985,5 +993,170 @@ describe('Pro-Tendency AI (proAi.ts)', () => {
     expect(round.winnerRole).toBe('ANCHOR');
     expect(round.reactionMs).toBeGreaterThanOrEqual(170);
     expect(round.reactionMs).toBeLessThanOrEqual(234);
+  });
+});
+
+function createMemoryStorage(initialRaw?: string): StorageLike & { store: Map<string, string> } {
+  const store = new Map<string, string>();
+  if (initialRaw !== undefined) {
+    store.set(BOOTH_STATS_STORAGE_KEY, initialRaw);
+  }
+  return {
+    store,
+    getItem(k: string): string | null {
+      return store.get(k) ?? null;
+    },
+    setItem(k: string, v: string): void {
+      store.set(k, v);
+    },
+    removeItem(k: string): void {
+      store.delete(k);
+    },
+  };
+}
+
+describe('Storage & Leaderboard Recovery (storage.ts)', () => {
+  it.each([
+    { label: 'invalid JSON syntax', raw: '{not valid json' },
+    { label: 'JSON null', raw: 'null' },
+    { label: 'JSON array', raw: '[1,2,3]' },
+    {
+      label: 'wrong-typed fields',
+      raw: JSON.stringify({
+        leaderboard: 'bad',
+        proWins: 'NaN',
+        crowdWins: -5,
+        muted: 123,
+        liveProProfile: { tag: 99 },
+      }),
+    },
+  ])('recovers safely to default BoothStats for $label without throwing', ({ raw }) => {
+    const storage = createMemoryStorage(raw);
+    const stats = loadBoothStats(storage);
+
+    expect(stats).toEqual({
+      leaderboard: [],
+      proWins: 0,
+      crowdWins: 0,
+      muted: false,
+      liveProProfile: null,
+    });
+  });
+
+  it('survives a blocked StorageLike throwing SecurityError on getItem and setItem', () => {
+    const blockedStorage: StorageLike = {
+      getItem(): string | null {
+        throw new Error('SecurityError: blocked');
+      },
+      setItem(): void {
+        throw new Error('SecurityError: blocked');
+      },
+    };
+
+    expect(() => loadBoothStats(blockedStorage)).not.toThrow();
+    expect(loadBoothStats(blockedStorage)).toEqual({
+      leaderboard: [],
+      proWins: 0,
+      crowdWins: 0,
+      muted: false,
+      liveProProfile: null,
+    });
+
+    expect(() =>
+      saveMatchResult(
+        { tag: 'KIOSK', fastestMs: 175, baitStreak: 2, winnerSide: 'CROWD' },
+        blockedStorage,
+      ),
+    ).not.toThrow();
+
+    const saved = saveMatchResult(
+      { tag: 'KIOSK', fastestMs: 175, baitStreak: 2, winnerSide: 'CROWD' },
+      blockedStorage,
+    );
+    expect(saved.crowdWins).toBe(1);
+    expect(saved.leaderboard).toHaveLength(1);
+
+    expect(() => saveLiveProProfile(DEFAULT_PRO_PROFILE, blockedStorage)).not.toThrow();
+    expect(() => saveMutePreference(true, blockedStorage)).not.toThrow();
+  });
+
+  it('adds leaderboard entry for 2P_DUEL (winnerSide: null) without changing proWins or crowdWins', () => {
+    const storage = createMemoryStorage();
+    const afterDuel = saveMatchResult(
+      { tag: 'DUELIST', fastestMs: 162, baitStreak: 3, winnerSide: null },
+      storage,
+    );
+
+    expect(afterDuel.proWins).toBe(0);
+    expect(afterDuel.crowdWins).toBe(0);
+    expect(afterDuel.leaderboard).toHaveLength(1);
+    expect(afterDuel.leaderboard[0]).toMatchObject({
+      tag: 'DUELIST',
+      fastestMs: 162,
+      baitStreak: 3,
+      vsProWon: false,
+    });
+  });
+
+  it('tracks PRO/CROWD wins, caps leaderboard at Top 10, and sorts ascending by fastestMs', () => {
+    const storage = createMemoryStorage();
+    const reactionTimes = [245, 198, 310, 152, 220, 184, 275, 165, 290, 205, 148, 260];
+
+    for (let i = 0; i < reactionTimes.length; i += 1) {
+      saveMatchResult(
+        {
+          tag: `P${i + 1}`,
+          fastestMs: reactionTimes[i],
+          baitStreak: i % 4,
+          winnerSide: i % 3 === 0 ? 'PRO' : 'CROWD',
+        },
+        storage,
+      );
+    }
+
+    const loaded = loadBoothStats(storage);
+    // 12 entries: indices 0, 3, 6, 9 => 4 PRO wins; remaining 8 => CROWD wins
+    expect(loaded.proWins).toBe(4);
+    expect(loaded.crowdWins).toBe(8);
+    expect(loaded.leaderboard).toHaveLength(10);
+
+    const expectedTop10 = [...reactionTimes].sort((a, b) => a - b).slice(0, 10);
+    expect(loaded.leaderboard.map((entry) => entry.fastestMs)).toEqual(expectedTop10);
+  });
+
+  it('persists and resets liveProProfile cleanly and sanitizes invalid stored profiles to null', () => {
+    const storage = createMemoryStorage();
+    const liveProfile: ProTimingProfile = {
+      ...DEFAULT_PRO_PROFILE,
+      tag: 'LIVE PRO GHOST',
+      isLiveCapture: true,
+    };
+
+    const persisted = saveLiveProProfile(liveProfile, storage);
+    expect(persisted.liveProProfile).toEqual(liveProfile);
+    expect(loadBoothStats(storage).liveProProfile).toEqual(liveProfile);
+
+    const reset = saveLiveProProfile(null, storage);
+    expect(reset.liveProProfile).toBeNull();
+    expect(loadBoothStats(storage).liveProProfile).toBeNull();
+
+    // Corrupt stored liveProProfile with non-positive quantile -> sanitized to null
+    const badProfileStorage = createMemoryStorage(
+      JSON.stringify({
+        leaderboard: [],
+        proWins: 2,
+        crowdWins: 1,
+        muted: true,
+        liveProProfile: {
+          ...liveProfile,
+          anchorReactionMs: { p10: -10, p25: 170, p50: 185, p75: 200, p90: 220 },
+        },
+      }),
+    );
+    const sanitized = loadBoothStats(badProfileStorage);
+    expect(sanitized.proWins).toBe(2);
+    expect(sanitized.crowdWins).toBe(1);
+    expect(sanitized.muted).toBe(true);
+    expect(sanitized.liveProProfile).toBeNull();
   });
 });

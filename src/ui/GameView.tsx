@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createSynthAudio, type SynthAudio } from '../audio/synthAudio';
+import { publishBoothMessage } from '../booth/broadcastSync';
 import {
   buildCapturedProProfile,
   createProCaptureSession,
@@ -27,6 +28,7 @@ import { advanceMatchRound, createMatchState, stepRound } from '../engine/simula
 import {
   loadBoothStats,
   saveLiveProProfile,
+  saveMatchResult,
   saveMutePreference,
 } from '../engine/storage';
 import type {
@@ -180,6 +182,7 @@ export default function GameView() {
   const proAiRef = useRef<ProAiController | null>(null);
   const captureSessionRef = useRef<ProCaptureSession | null>(null);
   const showCaptureModalRef = useRef<boolean>(false);
+  const matchSavedRef = useRef<boolean>(false);
   const killcamSliceRef = useRef<ReplayFrame[]>([]);
   const killcamElapsedRef = useRef<number>(0);
   const lastWarningBucketRef = useRef<number>(6);
@@ -246,6 +249,7 @@ export default function GameView() {
       setCaptureNotice(null);
       setIsCaptureRun(false);
       captureSessionRef.current = null;
+      matchSavedRef.current = false;
 
       const seed = Date.now() & 0x7fffffff;
       const fresh = createMatchState({
@@ -271,6 +275,7 @@ export default function GameView() {
     synthRef.current?.unlock();
     const session = createProCaptureSession(captureTagInput, 3);
     captureSessionRef.current = session;
+    matchSavedRef.current = false;
     setShowCaptureModal(false);
     setCaptureNotice(null);
     setIsCaptureRun(true);
@@ -294,9 +299,14 @@ export default function GameView() {
 
   const handleResetProCurve = useCallback(() => {
     synthRef.current?.unlock();
-    saveLiveProProfile(null);
+    const updatedStats = saveLiveProProfile(null);
     setActiveProfile(DEFAULT_PRO_PROFILE);
     setCaptureNotice('RESET TO DEFAULT PRO CURVE');
+    publishBoothMessage({
+      type: 'STATS_UPDATED',
+      stats: updatedStats,
+      timestamp: Date.now(),
+    });
   }, []);
 
   const advanceFromRoundEnd = useCallback(() => {
@@ -317,6 +327,12 @@ export default function GameView() {
       const savedStats = saveLiveProProfile(builtProfile);
       const savedProfile = savedStats.liveProProfile ?? builtProfile;
 
+      publishBoothMessage({
+        type: 'STATS_UPDATED',
+        stats: savedStats,
+        timestamp: Date.now(),
+      });
+
       captureSessionRef.current = null;
       proAiRef.current = null;
       setIsCaptureRun(false);
@@ -336,6 +352,70 @@ export default function GameView() {
 
     const next = advanceMatchRound(current);
     matchRef.current = next;
+
+    if (
+      next.phase === 'MATCH_OVER' &&
+      !matchSavedRef.current &&
+      next.config.mode !== 'ATTRACT_BOT' &&
+      !captureSessionRef.current
+    ) {
+      matchSavedRef.current = true;
+      const isProMatch = next.config.mode === '1P_PRO_AI';
+      const winnerPid = next.winnerPlayer ?? 'P1';
+      const winnerSide: 'PRO' | 'CROWD' | null = isProMatch
+        ? winnerPid === 'P1'
+          ? 'CROWD'
+          : 'PRO'
+        : null;
+
+      const p1Best = next.stats.P1.fastestReactionMs;
+      const p2Best = next.stats.P2.fastestReactionMs;
+      const fastestMs = isProMatch
+        ? p1Best
+        : next.stats[winnerPid].fastestReactionMs ??
+          (p1Best !== null && p2Best !== null
+            ? Math.min(p1Best, p2Best)
+            : (p1Best ?? p2Best));
+
+      const baitStreak = isProMatch
+        ? next.stats.P1.maxBaitStreak
+        : Math.max(next.stats.P1.maxBaitStreak, next.stats.P2.maxBaitStreak);
+
+      const tag = isProMatch
+        ? winnerPid === 'P1'
+          ? 'CROWD CHALLENGER'
+          : 'CROWD (VS PRO)'
+        : winnerPid === 'P1'
+          ? 'PLAYER 1'
+          : 'PLAYER 2';
+
+      const winnerLabel = isProMatch
+        ? winnerPid === 'P1'
+          ? 'CROWD CHALLENGER'
+          : (next.config.proProfileTag ?? 'PRO AI')
+        : winnerPid === 'P1'
+          ? 'PLAYER 1'
+          : 'PLAYER 2';
+
+      const updatedStats = saveMatchResult({
+        tag,
+        fastestMs,
+        baitStreak,
+        winnerSide,
+      });
+
+      publishBoothMessage({
+        type: 'MATCH_COMPLETE',
+        winner: winnerLabel,
+        reactionMs: fastestMs,
+        baitStreak,
+        vsPro: isProMatch,
+        winnerSide,
+        stats: updatedStats,
+        timestamp: Date.now(),
+      });
+    }
+
     effectsRef.current = createEffectsState();
     resetReplayState();
     clearPendingInput();
@@ -356,6 +436,7 @@ export default function GameView() {
     setActiveProfile(resolveActiveProProfile());
     proAiRef.current = null;
     captureSessionRef.current = null;
+    matchSavedRef.current = false;
     setIsCaptureRun(false);
     matchRef.current = createInitialTitleMatch();
     effectsRef.current = createEffectsState();
