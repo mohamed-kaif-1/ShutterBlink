@@ -47,6 +47,7 @@ import {
   type StorageLike,
 } from '../src/engine/storage';
 import type { InputFrame, ProTimingProfile, ReplayFrame, RoundState } from '../src/engine/types';
+import { generateQrMatrix } from '../src/render/qrCanvas';
 
 function makeInput(overrides: Partial<InputFrame> = {}): InputFrame {
   return { ...EMPTY_INPUT, ...overrides };
@@ -1158,5 +1159,82 @@ describe('Storage & Leaderboard Recovery (storage.ts)', () => {
     expect(sanitized.crowdWins).toBe(1);
     expect(sanitized.muted).toBe(true);
     expect(sanitized.liveProProfile).toBeNull();
+  });
+});
+
+describe('Offline QR Scorecard Matrix (qrCanvas.ts)', () => {
+  const EXPECTED_FINDER_7X7 = [
+    [true, true, true, true, true, true, true],
+    [true, false, false, false, false, false, true],
+    [true, false, true, true, true, false, true],
+    [true, false, true, true, true, false, true],
+    [true, false, true, true, true, false, true],
+    [true, false, false, false, false, false, true],
+    [true, true, true, true, true, true, true],
+  ];
+
+  function extractBlock(
+    matrix: boolean[][],
+    startRow: number,
+    startCol: number,
+    size: number,
+  ): boolean[][] {
+    return matrix
+      .slice(startRow, startRow + size)
+      .map((row) => row.slice(startCol, startCol + size));
+  }
+
+  it('wraps every generated QR matrix in a 4-module false quiet zone border', () => {
+    for (const payload of [
+      'SHUTTERBLINK|P1|165ms|BAITS:2',
+      'SHUTTERBLINK|CROWD_CHAMP|158ms|BAITS:4|MODE:PRO',
+      'SHUTTERBLINK|VERY_LONG_BOOTH_TAG_SCORE_LINE|144ms|BAITS:9|VS_PRO_VICTORY_1234',
+    ]) {
+      const matrix = generateQrMatrix(payload);
+      const size = matrix.length;
+      expect(matrix.every((row) => row.length === size)).toBe(true);
+
+      for (let r = 0; r < size; r += 1) {
+        for (let c = 0; c < size; c += 1) {
+          if (r < 4 || r >= size - 4 || c < 4 || c >= size - 4) {
+            expect(matrix[r][c], `Quiet zone (${r},${c}) must be false`).toBe(false);
+          }
+        }
+      }
+    }
+  });
+
+  it('places exact 7x7 finder patterns at top-left, top-right, and bottom-left inside quiet zone', () => {
+    for (const payload of ['SHORT', 'A'.repeat(40), 'B'.repeat(65)]) {
+      const matrix = generateQrMatrix(payload);
+      const size = matrix.length;
+
+      expect(extractBlock(matrix, 4, 4, 7)).toEqual(EXPECTED_FINDER_7X7);
+      expect(extractBlock(matrix, 4, size - 11, 7)).toEqual(EXPECTED_FINDER_7X7);
+      expect(extractBlock(matrix, size - 11, 4, 7)).toEqual(EXPECTED_FINDER_7X7);
+    }
+  });
+
+  it.each([
+    { label: 'short (<= 32 bytes -> V2)', payload: 'SHUTTERBLINK|P1|165ms|BAITS:1', expectedSize: 33 },
+    { label: 'exact 32 bytes (V2)', payload: 'X'.repeat(32), expectedSize: 33 },
+    { label: 'medium (33..53 bytes -> V3)', payload: 'X'.repeat(33), expectedSize: 37 },
+    { label: 'exact 53 bytes (V3)', payload: 'X'.repeat(53), expectedSize: 37 },
+    { label: 'long (54..78 bytes -> V4)', payload: 'X'.repeat(54), expectedSize: 41 },
+    { label: 'exact 78 bytes (V4)', payload: 'X'.repeat(78), expectedSize: 41 },
+  ])('auto-selects QR version matrix size for $label', ({ payload, expectedSize }) => {
+    const matrix = generateQrMatrix(payload);
+    expect(matrix).toHaveLength(expectedSize);
+    expect(matrix[0]).toHaveLength(expectedSize);
+  });
+
+  it('truncates payloads over 78 bytes cleanly to V4 (41x41) and stays deterministic', () => {
+    const oversizedPayload = 'SHUTTERBLINK|' + 'Z'.repeat(120);
+    const matrixA = generateQrMatrix(oversizedPayload);
+    const matrixB = generateQrMatrix(oversizedPayload);
+
+    expect(matrixA).toHaveLength(41);
+    expect(matrixA[0]).toHaveLength(41);
+    expect(matrixA).toEqual(matrixB);
   });
 });

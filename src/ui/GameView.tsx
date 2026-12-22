@@ -57,6 +57,7 @@ import {
   triggerShotEffects,
   type EffectsState,
 } from '../render/effects';
+import { renderScorecardQr } from '../render/qrCanvas';
 
 const ROUND_END_FLASH_MS = 900;
 
@@ -175,6 +176,7 @@ function getOutcomeCopy(
 
 export default function GameView() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasSizeRef = useRef<{ width: number; height: number; dpr: number }>({
     width: 1280,
@@ -983,8 +985,29 @@ export default function GameView() {
   const runnerTouchLocked = isAttractMode || (isSinglePlayer && ui.p1Role !== 'RUNNER');
   const anchorTouchLocked = isAttractMode || (isSinglePlayer && ui.p1Role !== 'ANCHOR');
   const p1BestMs = ui.stats.P1.fastestReactionMs;
+  const p2BestMs = ui.stats.P2.fastestReactionMs;
   const proBenchmarkMs = Math.round(activeProfile.anchorReactionMs.p50);
   const showBlitzBadge = (ui.phase === 'TITLE' && blitz) || (ui.phase !== 'TITLE' && ui.blitz);
+
+  const scorecardWinnerLabel = isSinglePlayer
+    ? ui.winnerPlayer === 'P1'
+      ? 'YOU'
+      : 'PRO_AI'
+    : (ui.winnerPlayer ?? 'P1');
+  const scorecardScoreText = `${ui.stats.P1.roundsWon}-${ui.stats.P2.roundsWon}`;
+  const scorecardBestMs = isSinglePlayer
+    ? p1BestMs
+    : p1BestMs !== null && p2BestMs !== null
+      ? Math.min(p1BestMs, p2BestMs)
+      : (p1BestMs ?? p2BestMs);
+  const scorecardTotalBaits = ui.stats.P1.baitsLanded + ui.stats.P2.baitsLanded;
+  const qrPayload = `SHUTTERBLINK|${scorecardWinnerLabel}|${scorecardScoreText}|BEST:${scorecardBestMs ?? '--'}ms|BAITS:${scorecardTotalBaits}`;
+
+  useEffect(() => {
+    if (ui.phase === 'MATCH_OVER' && !isAttractMode && qrCanvasRef.current) {
+      renderScorecardQr(qrCanvasRef.current, qrPayload);
+    }
+  }, [isAttractMode, qrPayload, ui.phase]);
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-[#070B14] text-slate-100 flex flex-col select-none">
@@ -1371,9 +1394,9 @@ export default function GameView() {
 
         {/* Match-Over Overlay */}
         {ui.phase === 'MATCH_OVER' && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/82 backdrop-blur-sm px-4">
-            <div className="w-full max-w-xl rounded-2xl border border-[#00F0FF]/55 bg-[#0A1120]/95 p-6 text-center shadow-[0_0_55px_rgba(0,240,255,0.28)]">
-              <div className="inline-block rounded-full border border-[#00F0FF]/40 bg-cyan-950/50 px-3.5 py-1 text-xs font-mono font-bold uppercase tracking-[0.24em] text-[#00F0FF] mb-2">
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/82 backdrop-blur-sm px-4 py-3">
+            <div className="w-full max-w-xl max-h-full overflow-y-auto rounded-2xl border border-[#00F0FF]/55 bg-[#0A1120]/95 p-5 text-center shadow-[0_0_55px_rgba(0,240,255,0.28)]">
+              <div className="inline-block rounded-full border border-[#00F0FF]/40 bg-cyan-950/50 px-3.5 py-1 text-xs font-mono font-bold uppercase tracking-[0.24em] text-[#00F0FF] mb-1.5">
                 {isSinglePlayer
                   ? ui.winnerPlayer === 'P1'
                     ? 'YOU WIN'
@@ -1382,15 +1405,15 @@ export default function GameView() {
                     ? 'PLAYER 1 WINS'
                     : 'PLAYER 2 WINS'}
               </div>
-              <h2 className="text-3xl sm:text-4xl font-black text-white mb-1">
+              <h2 className="text-2xl sm:text-3xl font-black text-white mb-0.5">
                 FINAL SCORE: {ui.stats.P1.roundsWon} - {ui.stats.P2.roundsWon}
               </h2>
-              <p className="text-xs font-mono text-slate-400 mb-4">
+              <p className="text-xs font-mono text-slate-400 mb-3">
                 First to {ui.winTarget} · {ui.roundNumber} Rounds Played
               </p>
 
               {isSinglePlayer && (
-                <div className="mb-4 rounded-lg border border-sky-500/35 bg-sky-950/35 px-3 py-2 text-xs font-mono text-sky-200">
+                <div className="mb-3 rounded-lg border border-sky-500/35 bg-sky-950/35 px-3 py-1.5 text-xs font-mono text-sky-200">
                   YOUR BEST:{' '}
                   <strong className="text-[#00F0FF]">
                     {p1BestMs !== null ? `${p1BestMs}ms` : '--'}
@@ -1401,7 +1424,7 @@ export default function GameView() {
               )}
 
               {/* Per-Player Stat Breakdown */}
-              <div className="grid grid-cols-2 gap-3 text-left text-xs font-mono mb-6">
+              <div className="grid grid-cols-2 gap-3 text-left text-xs font-mono mb-3.5">
                 {(['P1', 'P2'] as const).map((pid) => {
                   const s = ui.stats[pid];
                   const isWinner = ui.winnerPlayer === pid;
@@ -1459,6 +1482,29 @@ export default function GameView() {
                   );
                 })}
               </div>
+
+              {!isAttractMode && (
+                <div className="mb-4 flex items-center gap-3.5 rounded-xl border border-cyan-500/35 bg-slate-900/75 p-3 text-left">
+                  <canvas
+                    ref={qrCanvasRef}
+                    width={120}
+                    height={120}
+                    aria-label="Offline souvenir QR scorecard"
+                    className="h-[92px] w-[92px] sm:h-[104px] sm:w-[104px] rounded-lg bg-white shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[11px] font-mono font-black uppercase tracking-[0.2em] text-[#00AEEF] mb-1">
+                      OFFLINE SOUVENIR SCORECARD
+                    </div>
+                    <p className="text-xs text-slate-300 mb-1.5">
+                      Scan with any camera offline to save your match card.
+                    </p>
+                    <code className="block truncate rounded bg-slate-950/90 border border-slate-800 px-2 py-1 text-[11px] font-mono text-cyan-200">
+                      {qrPayload}
+                    </code>
+                  </div>
+                </div>
+              )}
 
               <div className="flex flex-col sm:flex-row gap-3">
                 <button
