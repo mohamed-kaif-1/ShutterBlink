@@ -1,4 +1,17 @@
 import { describe, expect, it } from 'vitest';
+import { createSynthAudio } from '../src/audio/synthAudio';
+import {
+  createAttractDuo,
+  shouldTriggerAttract,
+  stepAttractInputs,
+} from '../src/booth/attractBot';
+import {
+  buildCapturedProProfile,
+  createEmptyProCaptureSamples,
+  createProCaptureSession,
+  recordRoundAction,
+  recordRoundResult,
+} from '../src/booth/proCapture';
 import {
   ARENA_REF_WIDTH_PX,
   BLITZ_ROUND_DURATION_MS,
@@ -8,6 +21,7 @@ import {
   FIXED_DT_MS,
   GAP_END_X,
   GAP_START_X,
+  IDLE_ATTRACT_TIMEOUT_MS,
   JIGGLE_COOLDOWN_MS,
   JIGGLE_PEAK_MS,
   JIGGLE_PEAK_X,
@@ -1236,5 +1250,132 @@ describe('Offline QR Scorecard Matrix (qrCanvas.ts)', () => {
     expect(matrixA).toHaveLength(41);
     expect(matrixA[0]).toHaveLength(41);
     expect(matrixA).toEqual(matrixB);
+  });
+});
+
+describe('Live Pro Capture (proCapture.ts)', () => {
+  it('falls back to DEFAULT_PRO_PROFILE reaction quantiles on 0 hits and uses C9 GUEST PRO for blank tag', () => {
+    const samples = createEmptyProCaptureSamples();
+    const profile = buildCapturedProProfile('   ', samples);
+
+    expect(profile.tag).toBe('C9 GUEST PRO');
+    expect(profile.isLiveCapture).toBe(true);
+    expect(profile.anchorReactionMs).toEqual(DEFAULT_PRO_PROFILE.anchorReactionMs);
+  });
+
+  it('constructs clamped p50 and monotonic spread on 1 clean hit', () => {
+    const session = createProCaptureSession('GUEST ACE', 3);
+    expect(session.tag).toBe('GUEST ACE');
+
+    const hitRound = stepRound(
+      createRoundState(),
+      makeInput({ swing: true, fire: true }),
+      160,
+    );
+    recordRoundResult(session, 'ANCHOR', hitRound);
+
+    const profile = buildCapturedProProfile(session.tag, session.samples);
+    const { p10, p25, p50, p75, p90 } = profile.anchorReactionMs;
+
+    expect(p50).toBe(160);
+    expect(p10).toBeLessThanOrEqual(p25);
+    expect(p25).toBeLessThanOrEqual(p50);
+    expect(p50).toBeLessThanOrEqual(p75);
+    expect(p75).toBeLessThanOrEqual(p90);
+
+    // Extreme low/high single hit clamps p50 into [120, 350]
+    const lowSamples = { ...createEmptyProCaptureSamples(), reactionTimesMs: [60] };
+    expect(buildCapturedProProfile('FAST', lowSamples).anchorReactionMs.p50).toBe(120);
+
+    const highSamples = { ...createEmptyProCaptureSamples(), reactionTimesMs: [500] };
+    expect(buildCapturedProProfile('SLOW', highSamples).anchorReactionMs.p50).toBe(350);
+  });
+
+  it('computes monotonic quantiles on >= 2 clean hits and updates runner pacing from recorded actions', () => {
+    const session = createProCaptureSession('PRO VISITOR', 3);
+    recordRoundAction(session, 'jiggle', 5000);
+    recordRoundAction(session, 'decoy', 4200);
+    recordRoundAction(session, 'swing', 2100);
+
+    const hitA = stepRound(createRoundState(), makeInput({ swing: true, fire: true }), 140);
+    const hitB = stepRound(createRoundState(), makeInput({ swing: true, fire: true }), 200);
+    const hitC = stepRound(createRoundState(), makeInput({ swing: true, fire: true }), 175);
+    recordRoundResult(session, 'ANCHOR', hitA);
+    recordRoundResult(session, 'ANCHOR', hitB);
+    recordRoundResult(session, 'ANCHOR', hitC);
+
+    const profile = buildCapturedProProfile(session.tag, session.samples);
+    const { p10, p25, p50, p75, p90 } = profile.anchorReactionMs;
+
+    expect(session.completedRounds).toBe(3);
+    expect(p10).toBeLessThanOrEqual(p25);
+    expect(p25).toBeLessThanOrEqual(p50);
+    expect(p50).toBeLessThanOrEqual(p75);
+    expect(p75).toBeLessThanOrEqual(p90);
+    expect(profile.runnerPacing.swingWeight).toBeGreaterThan(0);
+  });
+});
+
+describe('Idle Attract Bot (attractBot.ts)', () => {
+  it('triggers only on TITLE or MATCH_OVER when idle >= 15000ms and no modal is open', () => {
+    expect(shouldTriggerAttract('TITLE', IDLE_ATTRACT_TIMEOUT_MS, false)).toBe(true);
+    expect(shouldTriggerAttract('MATCH_OVER', IDLE_ATTRACT_TIMEOUT_MS + 500, false)).toBe(true);
+    expect(shouldTriggerAttract('TITLE', IDLE_ATTRACT_TIMEOUT_MS - 1, false)).toBe(false);
+    expect(shouldTriggerAttract('TITLE', IDLE_ATTRACT_TIMEOUT_MS, true)).toBe(false);
+    expect(shouldTriggerAttract('ACTIVE', IDLE_ATTRACT_TIMEOUT_MS, false)).toBe(false);
+    expect(shouldTriggerAttract('KILLCAM', IDLE_ATTRACT_TIMEOUT_MS, false)).toBe(false);
+  });
+
+  it('produces deterministic legal inputs from createAttractDuo + stepAttractInputs', () => {
+    const runAttractTrace = (seed: number): string[] => {
+      const duo = createAttractDuo(DEFAULT_PRO_PROFILE, seed);
+      let match = createMatchState({ mode: 'ATTRACT_BOT', blitz: false, seed });
+      const trace: string[] = [];
+
+      for (let tick = 0; tick < 180 && !match.round.finished; tick += 1) {
+        const input = stepAttractInputs(duo, match);
+        expect(input.jiggle && input.swing).toBe(false);
+        if (input.jiggle) {
+          expect(match.round.jiggleCooldownMs).toBe(0);
+          expect(match.round.runnerAction).toBe('IDLE');
+        }
+        if (input.decoy) {
+          expect(match.round.decoyCharges).toBeGreaterThan(0);
+          expect(match.round.runnerAction).not.toBe('FULL_SWING');
+        }
+        trace.push(
+          `${tick}:${Number(input.jiggle)}${Number(input.decoy)}${Number(input.swing)}${Number(input.fire)}`,
+        );
+        match = {
+          ...match,
+          round: stepRound(match.round, input, FIXED_DT_MS),
+        };
+      }
+      return trace;
+    };
+
+    expect(runAttractTrace(808)).toEqual(runAttractTrace(808));
+    expect(runAttractTrace(808)).not.toEqual(runAttractTrace(909));
+  });
+});
+
+describe('Procedural Web Audio (synthAudio.ts)', () => {
+  it('runs safely in headless Node without AudioContext across unlock, mute, and all 6 synths', () => {
+    const synth = createSynthAudio(false);
+
+    expect(synth.isMuted()).toBe(false);
+    expect(() => synth.unlock()).not.toThrow();
+    expect(() => synth.playTickWarning()).not.toThrow();
+    expect(() => synth.playJiggle()).not.toThrow();
+    expect(() => synth.playHoloDecoy()).not.toThrow();
+    expect(() => synth.playRailShot(true)).not.toThrow();
+    expect(() => synth.playRailShot(false)).not.toThrow();
+    expect(() => synth.playSlowMoEnter()).not.toThrow();
+    expect(() => synth.playRoundEnd(true)).not.toThrow();
+    expect(() => synth.playRoundEnd(false)).not.toThrow();
+
+    synth.setMuted(true);
+    expect(synth.isMuted()).toBe(true);
+    expect(() => synth.playRailShot(true)).not.toThrow();
   });
 });

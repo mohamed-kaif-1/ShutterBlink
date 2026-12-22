@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { defineConfig, type Plugin } from 'vite';
+import type { Plugin } from 'vite';
+import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { viteSingleFile } from 'vite-plugin-singlefile';
@@ -32,5 +33,8 @@ export default defineConfig(({ mode }) => {
       tailwindcss(),
       ...(isOffline ? [viteSingleFile(), copyBoothHtmlPlugin()] : []),
     ],
+    test: {
+      include: ['tests/**/*.test.ts'],
+    },
   };
 });
