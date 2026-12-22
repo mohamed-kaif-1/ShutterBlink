@@ -1,0 +1,588 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { FIXED_DT_MS, SIGHTLINE_X } from '../engine/constants';
+import { advanceMatchRound, createMatchState, stepRound } from '../engine/simulation';
+import type {
+  InputFrame,
+  MatchPhase,
+  MatchState,
+  PlayerId,
+  PlayerMatchStats,
+  Role,
+  RoundOutcome,
+} from '../engine/types';
+import { renderArena } from '../render/canvasRenderer';
+import {
+  createEffectsState,
+  stepEffects,
+  triggerShotEffects,
+  type EffectsState,
+} from '../render/effects';
+
+interface UiSnapshot {
+  phase: MatchPhase;
+  roundNumber: number;
+  winTarget: number;
+  p1Role: Role;
+  p2Role: Role;
+  isMatchPoint: boolean;
+  stats: Record<PlayerId, PlayerMatchStats>;
+  winnerPlayer: PlayerId | null;
+  roundOutcome: RoundOutcome | null;
+  roundWinnerRole: Role | null;
+  reactionMs: number | null;
+  missDistancePx: number;
+}
+
+function snapshotFromMatch(match: MatchState): UiSnapshot {
+  return {
+    phase: match.phase,
+    roundNumber: match.roundNumber,
+    winTarget: match.winTarget,
+    p1Role: match.p1Role,
+    p2Role: match.p2Role,
+    isMatchPoint: match.isMatchPoint,
+    stats: {
+      P1: { ...match.stats.P1 },
+      P2: { ...match.stats.P2 },
+    },
+    winnerPlayer: match.winnerPlayer,
+    roundOutcome: match.round.outcome,
+    roundWinnerRole: match.round.winnerRole,
+    reactionMs: match.round.reactionMs,
+    missDistancePx: match.round.missDistancePx,
+  };
+}
+
+function createInitialTitleMatch(): MatchState {
+  const match = createMatchState({
+    mode: '2P_DUEL',
+    blitz: false,
+    seed: 1337,
+  });
+  match.phase = 'TITLE';
+  return match;
+}
+
+function getOutcomeCopy(
+  outcome: RoundOutcome | null,
+  reactionMs: number | null,
+  missDistancePx: number,
+): { title: string; detail: string; accent: string } {
+  switch (outcome) {
+    case 'HIT':
+      return {
+        title: 'CLEAN RAIL-BEAM HIT',
+        detail: `Reaction: ${reactionMs ?? 0}ms · 0px error`,
+        accent: 'text-[#00F0FF]',
+      };
+    case 'BAITED_JIGGLE':
+      return {
+        title: 'BAITED BY JIGGLE!',
+        detail: `Missed by ${missDistancePx}px`,
+        accent: 'text-[#FFB800]',
+      };
+    case 'BAITED_DECOY':
+      return {
+        title: 'BAITED BY HOLO-DECOY!',
+        detail: `Missed by ${missDistancePx}px`,
+        accent: 'text-[#E879F9]',
+      };
+    case 'WHIFF_EMPTY':
+      return {
+        title: 'SHOT INTO EMPTY GAP',
+        detail: `Missed by ${missDistancePx}px`,
+        accent: 'text-[#FF3366]',
+      };
+    case 'CROSSED':
+      return {
+        title: 'RUNNER CROSSED SAFE',
+        detail: 'Reached Safe Zone intact',
+        accent: 'text-[#00F0FF]',
+      };
+    case 'TIMEOUT':
+      return {
+        title: 'CLOCK EXPIRED — ANCHOR HOLDS',
+        detail: 'Runner failed to cross in time',
+        accent: 'text-[#00AEEF]',
+      };
+    default:
+      return {
+        title: 'ROUND COMPLETE',
+        detail: '',
+        accent: 'text-white',
+      };
+  }
+}
+
+export default function GameView() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasSizeRef = useRef<{ width: number; height: number; dpr: number }>({
+    width: 1280,
+    height: 600,
+    dpr: 1,
+  });
+
+  const matchRef = useRef<MatchState>(createInitialTitleMatch());
+  const effectsRef = useRef<EffectsState>(createEffectsState());
+  const pendingInputRef = useRef<InputFrame>({
+    jiggle: false,
+    decoy: false,
+    swing: false,
+    fire: false,
+  });
+
+  const [ui, setUi] = useState<UiSnapshot>(() => snapshotFromMatch(matchRef.current));
+
+  const syncUi = useCallback(() => {
+    setUi(snapshotFromMatch(matchRef.current));
+  }, []);
+
+  const clearPendingInput = useCallback(() => {
+    pendingInputRef.current.jiggle = false;
+    pendingInputRef.current.decoy = false;
+    pendingInputRef.current.swing = false;
+    pendingInputRef.current.fire = false;
+  }, []);
+
+  const startDuel = useCallback(() => {
+    const fresh = createMatchState({
+      mode: '2P_DUEL',
+      blitz: false,
+      seed: Date.now() & 0x7fffffff,
+    });
+    matchRef.current = fresh;
+    effectsRef.current = createEffectsState();
+    clearPendingInput();
+    syncUi();
+  }, [clearPendingInput, syncUi]);
+
+  const handleNextRound = useCallback(() => {
+    const current = matchRef.current;
+    if (current.phase !== 'ROUND_END') {
+      return;
+    }
+    const next = advanceMatchRound(current);
+    matchRef.current = next;
+    effectsRef.current = createEffectsState();
+    clearPendingInput();
+    syncUi();
+  }, [clearPendingInput, syncUi]);
+
+  const handleRematch = useCallback(() => {
+    startDuel();
+  }, [startDuel]);
+
+  const triggerAction = useCallback((action: keyof InputFrame) => {
+    if (matchRef.current.phase !== 'ACTIVE') {
+      return;
+    }
+    pendingInputRef.current[action] = true;
+  }, []);
+
+  // High-DPI ResizeObserver for Canvas
+  useEffect(() => {
+    const container = containerRef.current;
+    const canvas = canvasRef.current;
+    if (!container || !canvas) {
+      return;
+    }
+
+    const updateCanvasSize = () => {
+      const rect = container.getBoundingClientRect();
+      const width = Math.max(320, Math.floor(rect.width));
+      const height = Math.max(240, Math.floor(rect.height));
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      canvasSizeRef.current = { width, height, dpr };
+    };
+
+    updateCanvasSize();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(updateCanvasSize);
+      observer.observe(container);
+      return () => observer.disconnect();
+    }
+
+    window.addEventListener('resize', updateCanvasSize);
+    return () => window.removeEventListener('resize', updateCanvasSize);
+  }, []);
+
+  // 2P Keyboard Controls with e.repeat guard
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) {
+        return;
+      }
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+
+      const phase = matchRef.current.phase;
+      const code = e.code;
+
+      if (phase === 'TITLE') {
+        if (code === 'Space' || code === 'Enter') {
+          e.preventDefault();
+          startDuel();
+        }
+        return;
+      }
+
+      if (phase === 'ROUND_END') {
+        if (code === 'Space' || code === 'Enter' || code === 'KeyR') {
+          e.preventDefault();
+          handleNextRound();
+        }
+        return;
+      }
+
+      if (phase === 'MATCH_OVER') {
+        if (code === 'Space' || code === 'Enter' || code === 'KeyR') {
+          e.preventDefault();
+          handleRematch();
+        }
+        return;
+      }
+
+      if (phase === 'SWAP_BANNER') {
+        if (code === 'Space' || code === 'Enter') {
+          e.preventDefault();
+          matchRef.current.phase = 'ACTIVE';
+          matchRef.current.phaseTimerMs = 0;
+          syncUi();
+        }
+        return;
+      }
+
+      if (phase === 'ACTIVE') {
+        if (code === 'KeyA' || code === 'KeyJ') {
+          pendingInputRef.current.jiggle = true;
+        } else if (code === 'KeyS' || code === 'KeyK') {
+          pendingInputRef.current.decoy = true;
+        } else if (code === 'KeyD' || code === 'KeyL') {
+          pendingInputRef.current.swing = true;
+        } else if (code === 'Space') {
+          e.preventDefault();
+          pendingInputRef.current.fire = true;
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleNextRound, handleRematch, startDuel, syncUi]);
+
+  // Fixed-timestep rAF accumulator loop (zero per-frame React state updates)
+  useEffect(() => {
+    let rafId = 0;
+    let lastTime = performance.now();
+    let accumulator = 0;
+
+    const frame = (now: number) => {
+      const dt = Math.min(Math.max(0, now - lastTime), 100);
+      lastTime = now;
+      accumulator += dt;
+
+      const match = matchRef.current;
+      const effects = effectsRef.current;
+
+      stepEffects(effects, dt);
+
+      if (match.phase === 'SWAP_BANNER') {
+        match.phaseTimerMs = Math.max(0, match.phaseTimerMs - dt);
+        if (match.phaseTimerMs <= 0) {
+          match.phase = 'ACTIVE';
+          syncUi();
+        }
+      }
+
+      while (accumulator >= FIXED_DT_MS) {
+        accumulator -= FIXED_DT_MS;
+
+        if (match.phase === 'ACTIVE' && !match.round.finished) {
+          const input: InputFrame = {
+            jiggle: pendingInputRef.current.jiggle,
+            decoy: pendingInputRef.current.decoy,
+            swing: pendingInputRef.current.swing,
+            fire: pendingInputRef.current.fire,
+          };
+          pendingInputRef.current.jiggle = false;
+          pendingInputRef.current.decoy = false;
+          pendingInputRef.current.swing = false;
+          pendingInputRef.current.fire = false;
+
+          const prevAmmo = match.round.anchorAmmo;
+          const nextRound = stepRound(match.round, input, FIXED_DT_MS);
+          match.round = nextRound;
+
+          if (prevAmmo > 0 && nextRound.anchorAmmo === 0) {
+            triggerShotEffects(effects, nextRound.outcome === 'HIT', SIGHTLINE_X);
+          }
+
+          if (nextRound.finished) {
+            match.phase = 'ROUND_END';
+            syncUi();
+          }
+        }
+      }
+
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const { width, height, dpr } = canvasSizeRef.current;
+          renderArena(ctx, width, height, dpr, match, effects, null, 0);
+        }
+      }
+
+      rafId = requestAnimationFrame(frame);
+    };
+
+    rafId = requestAnimationFrame(frame);
+    return () => cancelAnimationFrame(rafId);
+  }, [syncUi]);
+
+  const anchorPlayer: PlayerId = ui.p1Role === 'ANCHOR' ? 'P1' : 'P2';
+  const runnerPlayer: PlayerId = ui.p1Role === 'RUNNER' ? 'P1' : 'P2';
+  const roundWinnerPlayer: PlayerId | null =
+    ui.roundWinnerRole === 'ANCHOR'
+      ? anchorPlayer
+      : ui.roundWinnerRole === 'RUNNER'
+        ? runnerPlayer
+        : null;
+
+  const outcomeInfo = getOutcomeCopy(
+    ui.roundOutcome,
+    ui.reactionMs,
+    ui.missDistancePx,
+  );
+
+  return (
+    <div className="h-screen w-screen overflow-hidden bg-[#070B14] text-slate-100 flex flex-col select-none">
+      {/* Compact Top Bar */}
+      <header className="flex items-center justify-between border-b border-cyan-500/20 px-4 py-2 shrink-0">
+        <div className="flex items-center gap-2.5">
+          <span className="h-2.5 w-2.5 rounded-full bg-[#00AEEF] shadow-[0_0_10px_#00AEEF]" />
+          <h1 className="text-lg sm:text-xl font-black tracking-[0.22em] text-white">
+            SHUTTERBLINK
+          </h1>
+          <span className="hidden sm:inline-block rounded border border-cyan-500/30 bg-cyan-950/40 px-2 py-0.5 text-[10px] font-mono uppercase tracking-widest text-cyan-300">
+            2P Duel
+          </span>
+        </div>
+
+        <div className="flex items-center gap-4 text-xs font-mono">
+          <span className="text-slate-300">
+            P1 ({ui.p1Role}):{' '}
+            <strong className="text-[#00AEEF]">{ui.stats.P1.roundsWon}</strong>
+          </span>
+          <span className="text-slate-600">|</span>
+          <span className="text-slate-300">
+            P2 ({ui.p2Role}):{' '}
+            <strong className="text-[#00F0FF]">{ui.stats.P2.roundsWon}</strong>
+          </span>
+        </div>
+      </header>
+
+      {/* Main Tactical Canvas Stage */}
+      <main className="relative flex-1 min-h-0 w-full" ref={containerRef}>
+        <canvas
+          ref={canvasRef}
+          className="block h-full w-full"
+          aria-label="SHUTTERBLINK tactical duel arena"
+        />
+
+        {/* Title Overlay */}
+        {ui.phase === 'TITLE' && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/82 backdrop-blur-sm px-4">
+            <div className="w-full max-w-xl rounded-2xl border border-cyan-500/40 bg-[#0A1120]/95 p-6 sm:p-8 text-center shadow-[0_0_60px_rgba(0,174,239,0.2)]">
+              <p className="text-xs font-mono uppercase tracking-[0.28em] text-[#00AEEF] mb-2">
+                One Bullet · Zero Second Chances
+              </p>
+              <h2 className="text-3xl sm:text-5xl font-black tracking-[0.14em] text-white mb-3">
+                SHUTTERBLINK
+              </h2>
+              <p className="text-sm sm:text-base text-slate-300 leading-relaxed mb-6">
+                Anchor holds the Shutter Gap with a single Rail-Beam charge. Runner
+                bluffs with Jiggle Bait and Holo-Decoy, then sprints on Full Swing.
+              </p>
+
+              <div className="grid grid-cols-2 gap-3 text-left text-xs font-mono mb-6">
+                <div className="rounded-lg border border-sky-500/30 bg-slate-900/70 p-3">
+                  <div className="text-[#00AEEF] font-bold mb-1">ANCHOR</div>
+                  <div className="text-slate-300">[SPACE] Fire 1 Rail-Beam</div>
+                </div>
+                <div className="rounded-lg border border-cyan-400/30 bg-slate-900/70 p-3">
+                  <div className="text-[#00F0FF] font-bold mb-1">RUNNER</div>
+                  <div className="text-slate-300">[A/J] Jiggle · [S/K] Holo · [D/L] Swing</div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={startDuel}
+                className="w-full sm:w-auto cursor-pointer rounded-xl bg-[#00AEEF] hover:bg-[#33C4FF] active:scale-[0.99] px-8 py-3.5 text-sm sm:text-base font-black tracking-[0.15em] text-[#040812] shadow-[0_0_24px_rgba(0,174,239,0.45)] transition"
+              >
+                PLAY 2P DUEL
+              </button>
+              <p className="mt-3 text-xs font-mono text-slate-400">
+                Press [SPACE] or [ENTER] to start
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Role Swap Banner */}
+        {ui.phase === 'SWAP_BANNER' && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/70 backdrop-blur-[2px] px-4">
+            <div className="rounded-2xl border border-[#00AEEF]/60 bg-[#0A1120]/95 px-8 py-6 text-center shadow-[0_0_40px_rgba(0,174,239,0.28)]">
+              <p className="text-xs font-mono uppercase tracking-[0.26em] text-[#00AEEF] mb-1">
+                {ui.isMatchPoint ? 'MATCH POINT — 6.5s CLOCK' : `ROUND ${ui.roundNumber}`}
+              </p>
+              <h2 className="text-2xl sm:text-3xl font-black tracking-wider text-white mb-3">
+                SWAP ROLES
+              </h2>
+              <div className="flex flex-wrap items-center justify-center gap-4 text-xs sm:text-sm font-mono">
+                <span className="rounded border border-sky-500/40 bg-sky-950/50 px-3 py-1.5 text-sky-200">
+                  P1: <strong>{ui.p1Role}</strong> (
+                  {ui.p1Role === 'ANCHOR' ? '[SPACE]' : '[A/S/D]'})
+                </span>
+                <span className="rounded border border-cyan-400/40 bg-cyan-950/50 px-3 py-1.5 text-cyan-200">
+                  P2: <strong>{ui.p2Role}</strong> (
+                  {ui.p2Role === 'ANCHOR' ? '[SPACE]' : '[J/K/L]'})
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Round-End Overlay */}
+        {ui.phase === 'ROUND_END' && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/65 px-4">
+            <div className="w-full max-w-md rounded-2xl border border-cyan-500/40 bg-[#0A1120]/95 p-6 text-center shadow-[0_0_45px_rgba(0,174,239,0.22)]">
+              <div className="inline-block rounded-full border border-slate-700 bg-slate-900 px-3 py-1 text-[11px] font-mono uppercase tracking-widest text-slate-300 mb-2">
+                {ui.roundOutcome ?? 'FINISHED'}
+              </div>
+              <h2 className={`text-2xl sm:text-3xl font-black tracking-tight mb-1 ${outcomeInfo.accent}`}>
+                {outcomeInfo.title}
+              </h2>
+              <p className="text-sm font-mono text-slate-200 mb-3">
+                {outcomeInfo.detail}
+              </p>
+              {roundWinnerPlayer && ui.roundWinnerRole && (
+                <p className="text-xs font-mono uppercase tracking-widest text-slate-400 mb-5">
+                  {roundWinnerPlayer} ({ui.roundWinnerRole}) TAKES ROUND {ui.roundNumber}
+                </p>
+              )}
+
+              <button
+                type="button"
+                onClick={handleNextRound}
+                className="w-full cursor-pointer rounded-xl bg-[#00AEEF] hover:bg-[#33C4FF] active:scale-[0.99] px-6 py-3 text-sm font-black tracking-[0.14em] text-[#040812] shadow-[0_0_20px_rgba(0,174,239,0.38)] transition"
+              >
+                NEXT ROUND [SPACE / ENTER]
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Match-Over Overlay */}
+        {ui.phase === 'MATCH_OVER' && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#070B14]/78 backdrop-blur-sm px-4">
+            <div className="w-full max-w-md rounded-2xl border border-[#00F0FF]/50 bg-[#0A1120]/95 p-6 text-center shadow-[0_0_50px_rgba(0,240,255,0.25)]">
+              <p className="text-xs font-mono uppercase tracking-[0.26em] text-[#00F0FF] mb-1">
+                Match Complete
+              </p>
+              <h2 className="text-3xl font-black text-white mb-2">
+                {ui.winnerPlayer ?? 'P1'} WINS THE DUEL
+              </h2>
+              <p className="text-sm font-mono text-slate-300 mb-5">
+                Final Score: P1 {ui.stats.P1.roundsWon} — {ui.stats.P2.roundsWon} P2
+              </p>
+              <button
+                type="button"
+                onClick={handleRematch}
+                className="w-full cursor-pointer rounded-xl bg-[#00F0FF] hover:bg-[#67F7FF] active:scale-[0.99] px-6 py-3 text-sm font-black tracking-[0.14em] text-[#040812] shadow-[0_0_20px_rgba(0,240,255,0.4)] transition"
+              >
+                REMATCH [R / ENTER]
+              </button>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Responsive Booth Touch Controls Bar */}
+      <section
+        aria-label="Touch duel controls"
+        className="border-t border-cyan-500/20 bg-[#090F1D] px-3 sm:px-6 py-2 shrink-0"
+      >
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-2 sm:gap-4">
+          {/* Runner Touch Pads */}
+          <div className="flex items-center gap-1.5 sm:gap-2.5 flex-1">
+            <span className="hidden md:inline-block text-[10px] font-mono uppercase tracking-wider text-cyan-300/80 mr-1">
+              {runnerPlayer} RUNNER
+            </span>
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                triggerAction('jiggle');
+              }}
+              className="flex-1 sm:flex-initial cursor-pointer rounded-lg border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 active:bg-amber-500/40 px-3 sm:px-4 py-2.5 text-xs sm:text-sm font-black tracking-wider text-amber-300 touch-manipulation"
+            >
+              JIGGLE <span className="opacity-70 font-mono text-[10px]">[A]</span>
+            </button>
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                triggerAction('decoy');
+              }}
+              className="flex-1 sm:flex-initial cursor-pointer rounded-lg border border-fuchsia-400/50 bg-fuchsia-500/15 hover:bg-fuchsia-500/25 active:bg-fuchsia-500/40 px-3 sm:px-4 py-2.5 text-xs sm:text-sm font-black tracking-wider text-fuchsia-300 touch-manipulation"
+            >
+              HOLO <span className="opacity-70 font-mono text-[10px]">[S]</span>
+            </button>
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                triggerAction('swing');
+              }}
+              className="flex-1 sm:flex-initial cursor-pointer rounded-lg border border-cyan-400/50 bg-cyan-500/15 hover:bg-cyan-500/25 active:bg-cyan-500/40 px-3 sm:px-4 py-2.5 text-xs sm:text-sm font-black tracking-wider text-cyan-200 touch-manipulation"
+            >
+              SWING <span className="opacity-70 font-mono text-[10px]">[D]</span>
+            </button>
+          </div>
+
+          {/* Anchor Fire Pad */}
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="hidden md:inline-block text-[10px] font-mono uppercase tracking-wider text-sky-300/80">
+              {anchorPlayer} ANCHOR
+            </span>
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                triggerAction('fire');
+              }}
+              className="cursor-pointer rounded-lg border border-[#00AEEF]/70 bg-[#00AEEF]/25 hover:bg-[#00AEEF]/35 active:bg-[#00AEEF]/55 px-5 sm:px-8 py-2.5 text-xs sm:text-sm font-black tracking-widest text-white shadow-[0_0_16px_rgba(0,174,239,0.28)] touch-manipulation"
+            >
+              FIRE <span className="opacity-75 font-mono text-[10px]">[SPACE]</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Required Clean-Room Footer Disclaimer */}
+      <footer className="border-t border-slate-800/80 bg-[#060911] px-4 py-1.5 text-center text-[11px] text-slate-400 shrink-0">
+        SHUTTERBLINK is an independent fan/hackathon project and is not endorsed by Riot Games.
+      </footer>
+    </div>
+  );
+}
