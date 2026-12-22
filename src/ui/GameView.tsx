@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createSynthAudio, type SynthAudio } from '../audio/synthAudio';
+import {
+  createAttractDuo,
+  shouldTriggerAttract,
+  stepAttractInputs,
+  type AttractDuoControllers,
+} from '../booth/attractBot';
 import { publishBoothMessage } from '../booth/broadcastSync';
 import {
   buildCapturedProProfile,
@@ -180,6 +186,9 @@ export default function GameView() {
   const effectsRef = useRef<EffectsState>(createEffectsState());
   const replayBufferRef = useRef<ReplayBuffer>(createReplayBuffer(REPLAY_BUFFER_CAPACITY));
   const proAiRef = useRef<ProAiController | null>(null);
+  const attractDuoRef = useRef<AttractDuoControllers | null>(null);
+  const attractRematchTimerRef = useRef<number>(0);
+  const lastInteractionTimeRef = useRef<number>(performance.now());
   const captureSessionRef = useRef<ProCaptureSession | null>(null);
   const showCaptureModalRef = useRef<boolean>(false);
   const matchSavedRef = useRef<boolean>(false);
@@ -195,6 +204,7 @@ export default function GameView() {
 
   const [muted, setMuted] = useState<boolean>(() => loadBoothStats().muted);
   const [selectedMode, setSelectedMode] = useState<GameMode>('2P_DUEL');
+  const [blitz, setBlitz] = useState<boolean>(false);
   const [activeProfile, setActiveProfile] = useState<ProTimingProfile>(() =>
     resolveActiveProProfile(),
   );
@@ -203,6 +213,10 @@ export default function GameView() {
   const [isCaptureRun, setIsCaptureRun] = useState<boolean>(false);
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
 
+  const selectedModeRef = useRef<GameMode>(selectedMode);
+  const blitzRef = useRef<boolean>(blitz);
+  selectedModeRef.current = selectedMode;
+  blitzRef.current = blitz;
   showCaptureModalRef.current = showCaptureModal;
   const synthRef = useRef<SynthAudio | null>(null);
   if (synthRef.current === null) {
@@ -240,21 +254,25 @@ export default function GameView() {
   }, []);
 
   const startMatch = useCallback(
-    (modeOverride?: GameMode) => {
+    (modeOverride?: GameMode, blitzOverride?: boolean) => {
       synthRef.current?.unlock();
-      const targetMode = modeOverride ?? selectedMode;
+      lastInteractionTimeRef.current = performance.now();
+      const targetMode = modeOverride ?? selectedModeRef.current;
+      const targetBlitz = blitzOverride ?? blitzRef.current;
       const profile = resolveActiveProProfile();
       setActiveProfile(profile);
       setSelectedMode(targetMode);
       setCaptureNotice(null);
       setIsCaptureRun(false);
       captureSessionRef.current = null;
+      attractDuoRef.current = null;
+      attractRematchTimerRef.current = 0;
       matchSavedRef.current = false;
 
       const seed = Date.now() & 0x7fffffff;
       const fresh = createMatchState({
         mode: targetMode,
-        blitz: false,
+        blitz: targetBlitz,
         seed,
         proProfileTag: targetMode === '1P_PRO_AI' ? profile.tag : undefined,
       });
@@ -268,8 +286,30 @@ export default function GameView() {
       clearPendingInput();
       syncUi();
     },
-    [clearPendingInput, resetReplayState, selectedMode, syncUi],
+    [clearPendingInput, resetReplayState, syncUi],
   );
+
+  const startAttractMatch = useCallback(() => {
+    const profile = resolveActiveProProfile();
+    const seed = Date.now() & 0x7fffffff;
+    const fresh = createMatchState({
+      mode: 'ATTRACT_BOT',
+      blitz: false,
+      seed,
+      proProfileTag: profile.tag,
+    });
+    proAiRef.current = null;
+    captureSessionRef.current = null;
+    attractDuoRef.current = createAttractDuo(profile, seed);
+    attractRematchTimerRef.current = 0;
+    matchSavedRef.current = false;
+
+    matchRef.current = fresh;
+    effectsRef.current = createEffectsState();
+    resetReplayState();
+    clearPendingInput();
+    syncUi();
+  }, [clearPendingInput, resetReplayState, syncUi]);
 
   const startCaptureSession = useCallback(() => {
     synthRef.current?.unlock();
@@ -428,13 +468,19 @@ export default function GameView() {
   }, [advanceFromRoundEnd]);
 
   const handleRematch = useCallback(() => {
-    startMatch(matchRef.current.config.mode === '1P_PRO_AI' ? '1P_PRO_AI' : '2P_DUEL');
+    startMatch(
+      matchRef.current.config.mode === '1P_PRO_AI' ? '1P_PRO_AI' : '2P_DUEL',
+      matchRef.current.config.blitz,
+    );
   }, [startMatch]);
 
   const handleReturnToTitle = useCallback(() => {
     synthRef.current?.unlock();
+    lastInteractionTimeRef.current = performance.now();
     setActiveProfile(resolveActiveProProfile());
     proAiRef.current = null;
+    attractDuoRef.current = null;
+    attractRematchTimerRef.current = 0;
     captureSessionRef.current = null;
     matchSavedRef.current = false;
     setIsCaptureRun(false);
@@ -447,8 +493,9 @@ export default function GameView() {
 
   const triggerAction = useCallback((action: keyof InputFrame) => {
     synthRef.current?.unlock();
+    lastInteractionTimeRef.current = performance.now();
     const match = matchRef.current;
-    if (match.phase !== 'ACTIVE') {
+    if (match.phase !== 'ACTIVE' || match.config.mode === 'ATTRACT_BOT') {
       return;
     }
     if (match.config.mode === '1P_PRO_AI') {
@@ -493,12 +540,31 @@ export default function GameView() {
     return () => window.removeEventListener('resize', updateCanvasSize);
   }, []);
 
-  // 2P Keyboard Controls with e.repeat guard
+  // 2P Keyboard Controls + Attract Wakeup with e.repeat guard
   useEffect(() => {
+    const isModifierOnlyKey = (key: string) =>
+      key === 'Shift' ||
+      key === 'Control' ||
+      key === 'Alt' ||
+      key === 'Meta' ||
+      key === 'CapsLock' ||
+      key === 'Tab';
+
+    const onPointerDown = (e: PointerEvent) => {
+      lastInteractionTimeRef.current = performance.now();
+      if (matchRef.current.config.mode === 'ATTRACT_BOT') {
+        e.preventDefault();
+        e.stopPropagation();
+        startMatch(selectedModeRef.current, blitzRef.current);
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) {
         return;
       }
+
+      lastInteractionTimeRef.current = performance.now();
 
       if (showCaptureModalRef.current) {
         if (e.key === 'Escape' || e.code === 'Escape') {
@@ -512,6 +578,14 @@ export default function GameView() {
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement
       ) {
+        return;
+      }
+
+      if (matchRef.current.config.mode === 'ATTRACT_BOT') {
+        if (!isModifierOnlyKey(e.key)) {
+          e.preventDefault();
+          startMatch(selectedModeRef.current, blitzRef.current);
+        }
         return;
       }
 
@@ -546,6 +620,11 @@ export default function GameView() {
         if (code === 'Digit2') {
           e.preventDefault();
           setSelectedMode('1P_PRO_AI');
+          return;
+        }
+        if (code === 'KeyB') {
+          e.preventDefault();
+          setBlitz((prev) => !prev);
           return;
         }
         if (code === 'Space' || code === 'Enter') {
@@ -609,8 +688,12 @@ export default function GameView() {
       }
     };
 
+    window.addEventListener('pointerdown', onPointerDown, { capture: true });
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, { capture: true });
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [
     clearPendingInput,
     handleNextRound,
@@ -637,37 +720,58 @@ export default function GameView() {
 
       stepEffects(effects, dt);
 
-      if (match.phase === 'SWAP_BANNER') {
-        match.phaseTimerMs = Math.max(0, match.phaseTimerMs - dt);
-        if (match.phaseTimerMs <= 0) {
-          match.phase = 'ACTIVE';
-          match.phaseTimerMs = 0;
+      const idleElapsedMs = performance.now() - lastInteractionTimeRef.current;
+      if (
+        match.config.mode !== 'ATTRACT_BOT' &&
+        !captureSessionRef.current &&
+        shouldTriggerAttract(match.phase, idleElapsedMs, showCaptureModalRef.current)
+      ) {
+        startAttractMatch();
+      }
+
+      const activeMatch = matchRef.current;
+
+      if (activeMatch.phase === 'SWAP_BANNER') {
+        activeMatch.phaseTimerMs = Math.max(0, activeMatch.phaseTimerMs - dt);
+        if (activeMatch.phaseTimerMs <= 0) {
+          activeMatch.phase = 'ACTIVE';
+          activeMatch.phaseTimerMs = 0;
           effectsRef.current = createEffectsState();
           resetReplayState();
           clearPendingInput();
           syncUi();
         }
-      } else if (match.phase === 'KILLCAM') {
-        match.phaseTimerMs = Math.max(0, match.phaseTimerMs - dt);
+      } else if (activeMatch.phase === 'KILLCAM') {
+        activeMatch.phaseTimerMs = Math.max(0, activeMatch.phaseTimerMs - dt);
         killcamElapsedRef.current = Math.min(
           KILLCAM_DURATION_MS,
           killcamElapsedRef.current + dt,
         );
-        if (match.phaseTimerMs <= 0) {
-          synthRef.current?.playRoundEnd(match.round.winnerRole === 'ANCHOR');
+        if (activeMatch.phaseTimerMs <= 0) {
+          synthRef.current?.playRoundEnd(activeMatch.round.winnerRole === 'ANCHOR');
           advanceFromRoundEnd();
         }
-      } else if (match.phase === 'ROUND_END') {
-        match.phaseTimerMs = Math.max(0, match.phaseTimerMs - dt);
-        if (match.phaseTimerMs <= 0) {
+      } else if (activeMatch.phase === 'ROUND_END') {
+        activeMatch.phaseTimerMs = Math.max(0, activeMatch.phaseTimerMs - dt);
+        if (activeMatch.phaseTimerMs <= 0) {
           advanceFromRoundEnd();
+        }
+      } else if (
+        activeMatch.phase === 'MATCH_OVER' &&
+        activeMatch.config.mode === 'ATTRACT_BOT'
+      ) {
+        attractRematchTimerRef.current += dt;
+        if (attractRematchTimerRef.current >= 2000) {
+          attractRematchTimerRef.current = 0;
+          startAttractMatch();
         }
       }
 
       while (accumulator >= FIXED_DT_MS) {
         accumulator -= FIXED_DT_MS;
 
-        if (match.phase === 'ACTIVE' && !match.round.finished) {
+        const loopMatch = matchRef.current;
+        if (loopMatch.phase === 'ACTIVE' && !loopMatch.round.finished) {
           const rawInput: InputFrame = {
             jiggle: pendingInputRef.current.jiggle,
             decoy: pendingInputRef.current.decoy,
@@ -680,10 +784,12 @@ export default function GameView() {
           pendingInputRef.current.fire = false;
 
           let input: InputFrame = rawInput;
-          if (match.config.mode === '1P_PRO_AI' && proAiRef.current) {
+          if (loopMatch.config.mode === 'ATTRACT_BOT' && attractDuoRef.current) {
+            input = stepAttractInputs(attractDuoRef.current, loopMatch);
+          } else if (loopMatch.config.mode === '1P_PRO_AI' && proAiRef.current) {
             const ai = proAiRef.current;
-            if (match.p1Role === 'ANCHOR') {
-              const aiRunner = ai.decideRunner(match.round, match.roundNumber);
+            if (loopMatch.p1Role === 'ANCHOR') {
+              const aiRunner = ai.decideRunner(loopMatch.round, loopMatch.roundNumber);
               input = {
                 jiggle: aiRunner.jiggle,
                 decoy: aiRunner.decoy,
@@ -691,7 +797,7 @@ export default function GameView() {
                 fire: rawInput.fire,
               };
             } else {
-              const aiFire = ai.decideAnchor(match.round);
+              const aiFire = ai.decideAnchor(loopMatch.round);
               input = {
                 jiggle: rawInput.jiggle,
                 decoy: rawInput.decoy,
@@ -701,12 +807,12 @@ export default function GameView() {
             }
           }
 
-          const prevRound = match.round;
+          const prevRound = loopMatch.round;
           const nextRound = stepRound(prevRound, input, FIXED_DT_MS);
-          match.round = nextRound;
+          loopMatch.round = nextRound;
 
           const activeCapture = captureSessionRef.current;
-          if (activeCapture && match.p1Role === 'RUNNER') {
+          if (activeCapture && loopMatch.p1Role === 'RUNNER') {
             if (
               prevRound.runnerAction !== 'JIGGLE_BAIT' &&
               nextRound.runnerAction === 'JIGGLE_BAIT'
@@ -775,7 +881,7 @@ export default function GameView() {
             if (captureSessionRef.current) {
               recordRoundResult(
                 captureSessionRef.current,
-                match.p1Role,
+                loopMatch.p1Role,
                 nextRound,
               );
             }
@@ -785,11 +891,11 @@ export default function GameView() {
                 KILLCAM_POST_FRAMES,
               );
               killcamElapsedRef.current = 0;
-              match.phase = 'KILLCAM';
-              match.phaseTimerMs = KILLCAM_DURATION_MS;
+              loopMatch.phase = 'KILLCAM';
+              loopMatch.phaseTimerMs = KILLCAM_DURATION_MS;
             } else {
-              match.phase = 'ROUND_END';
-              match.phaseTimerMs = ROUND_END_FLASH_MS;
+              loopMatch.phase = 'ROUND_END';
+              loopMatch.phaseTimerMs = ROUND_END_FLASH_MS;
               synthRef.current?.playRoundEnd(nextRound.winnerRole === 'ANCHOR');
             }
             syncUi();
@@ -801,11 +907,12 @@ export default function GameView() {
       if (canvas) {
         const ctx = canvas.getContext('2d');
         if (ctx) {
+          const drawMatch = matchRef.current;
           const { width, height, dpr } = canvasSizeRef.current;
           let killcamFrame: ReplayFrame | null = null;
           let killcamProgress = 0;
 
-          if (match.phase === 'KILLCAM') {
+          if (drawMatch.phase === 'KILLCAM') {
             const slice = killcamSliceRef.current;
             const elapsed = killcamElapsedRef.current;
             killcamProgress = Math.max(0, Math.min(1, elapsed / KILLCAM_DURATION_MS));
@@ -833,7 +940,7 @@ export default function GameView() {
             width,
             height,
             dpr,
-            match,
+            drawMatch,
             effects,
             killcamFrame,
             killcamProgress,
@@ -846,7 +953,13 @@ export default function GameView() {
 
     rafId = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(rafId);
-  }, [advanceFromRoundEnd, clearPendingInput, resetReplayState, syncUi]);
+  }, [
+    advanceFromRoundEnd,
+    clearPendingInput,
+    resetReplayState,
+    startAttractMatch,
+    syncUi,
+  ]);
 
   const anchorPlayer: PlayerId = ui.p1Role === 'ANCHOR' ? 'P1' : 'P2';
   const runnerPlayer: PlayerId = ui.p1Role === 'RUNNER' ? 'P1' : 'P2';
@@ -864,12 +977,14 @@ export default function GameView() {
   );
 
   const isSinglePlayer = ui.mode === '1P_PRO_AI';
-  const p1Display = isSinglePlayer ? 'YOU' : 'P1';
-  const p2Display = isSinglePlayer ? 'PRO AI' : 'P2';
-  const runnerTouchLocked = isSinglePlayer && ui.p1Role !== 'RUNNER';
-  const anchorTouchLocked = isSinglePlayer && ui.p1Role !== 'ANCHOR';
+  const isAttractMode = ui.mode === 'ATTRACT_BOT';
+  const p1Display = isSinglePlayer ? 'YOU' : isAttractMode ? 'BOT 1' : 'P1';
+  const p2Display = isSinglePlayer ? 'PRO AI' : isAttractMode ? 'BOT 2' : 'P2';
+  const runnerTouchLocked = isAttractMode || (isSinglePlayer && ui.p1Role !== 'RUNNER');
+  const anchorTouchLocked = isAttractMode || (isSinglePlayer && ui.p1Role !== 'ANCHOR');
   const p1BestMs = ui.stats.P1.fastestReactionMs;
   const proBenchmarkMs = Math.round(activeProfile.anchorReactionMs.p50);
+  const showBlitzBadge = (ui.phase === 'TITLE' && blitz) || (ui.phase !== 'TITLE' && ui.blitz);
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-[#070B14] text-slate-100 flex flex-col select-none">
@@ -883,13 +998,20 @@ export default function GameView() {
           <span className="hidden xl:inline-block rounded border border-cyan-500/30 bg-cyan-950/40 px-2 py-0.5 text-[10px] font-mono uppercase tracking-widest text-cyan-300">
             {isCaptureRun
               ? 'Live Pro Capture'
-              : isSinglePlayer
-                ? '1P vs Pro AI'
-                : '2P Duel'}
+              : isAttractMode
+                ? 'Attract Demo'
+                : isSinglePlayer
+                  ? '1P vs Pro AI'
+                  : '2P Duel'}
           </span>
           {isCaptureRun && ui.phase !== 'TITLE' && (
             <span className="rounded border border-fuchsia-400/60 bg-fuchsia-950/60 px-2.5 py-0.5 text-[11px] font-mono font-bold tracking-wider text-fuchsia-200">
               LIVE PRO CAPTURE: ROUND {Math.min(3, ui.roundNumber)}/3
+            </span>
+          )}
+          {showBlitzBadge && (
+            <span className="rounded border border-amber-400/65 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-mono font-black tracking-wider text-amber-300">
+              BLITZ QUEUE: ON
             </span>
           )}
         </div>
@@ -1036,7 +1158,7 @@ export default function GameView() {
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-3 text-left text-xs font-mono mb-5">
+              <div className="grid grid-cols-2 gap-3 text-left text-xs font-mono mb-4">
                 <div className="rounded-lg border border-sky-500/30 bg-slate-900/70 p-2.5">
                   <div className="text-[#00AEEF] font-bold mb-0.5">ANCHOR</div>
                   <div className="text-slate-300">[SPACE] Fire 1 Rail-Beam</div>
@@ -1050,6 +1172,17 @@ export default function GameView() {
               <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
                 <button
                   type="button"
+                  onClick={() => setBlitz((prev) => !prev)}
+                  className={`w-full sm:w-auto cursor-pointer rounded-xl border px-5 py-3 text-xs sm:text-sm font-mono font-black tracking-wider transition ${
+                    blitz
+                      ? 'border-amber-400 bg-amber-500/20 text-amber-200 shadow-[0_0_18px_rgba(255,184,0,0.25)]'
+                      : 'border-slate-600 bg-slate-900/80 text-slate-300 hover:border-slate-400'
+                  }`}
+                >
+                  {blitz ? '[B] BLITZ QUEUE: ON (Bo3 · 6.0s)' : '[B] BLITZ QUEUE: OFF (Bo5 · 8.0s)'}
+                </button>
+                <button
+                  type="button"
                   onClick={() => startMatch()}
                   className="w-full sm:w-auto cursor-pointer rounded-xl bg-[#00AEEF] hover:bg-[#33C4FF] active:scale-[0.99] px-8 py-3 text-sm sm:text-base font-black tracking-[0.15em] text-[#040812] shadow-[0_0_24px_rgba(0,174,239,0.45)] transition"
                 >
@@ -1057,8 +1190,22 @@ export default function GameView() {
                 </button>
               </div>
               <p className="mt-2.5 text-xs font-mono text-slate-400">
-                Press [1] / [2] to switch mode · [SPACE] or [ENTER] to start · [Ctrl+Shift+P] Live Pro Capture
+                [1]/[2] Mode · [B] Blitz · [SPACE]/[ENTER] Start · [Ctrl+Shift+P] Live Pro Capture
               </p>
+            </div>
+          </div>
+        )}
+
+        {/* Attract Bot Overlay */}
+        {isAttractMode && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-14 z-30 flex flex-col items-center gap-2 px-4">
+            <span className="rounded-full border border-cyan-400/50 bg-[#0A1120]/90 px-3.5 py-1 text-[11px] font-mono font-bold uppercase tracking-[0.25em] text-cyan-300">
+              ATTRACT DEMO
+            </span>
+            <div className="rounded-xl border border-[#00F0FF]/70 bg-[#070B14]/90 px-6 py-2.5 text-center shadow-[0_0_30px_rgba(0,240,255,0.28)] animate-pulse">
+              <span className="text-base sm:text-xl font-black tracking-[0.2em] text-white">
+                PRESS ANY KEY TO PLAY
+              </span>
             </div>
           </div>
         )}

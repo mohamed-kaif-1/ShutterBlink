@@ -637,7 +637,12 @@ function drawHud(
   const cardH = compact ? 64 : 72;
   const sidePad = compact ? 22 : 34;
 
-  const p1Label = match.config.mode === '1P_PRO_AI' ? 'YOU' : 'P1';
+  const p1Label =
+    match.config.mode === '1P_PRO_AI'
+      ? 'YOU'
+      : match.config.mode === 'ATTRACT_BOT'
+        ? 'BOT 1'
+        : 'P1';
   const p2Label =
     match.config.mode === '1P_PRO_AI'
       ? 'PRO AI'
