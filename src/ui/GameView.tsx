@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FIXED_DT_MS, SIGHTLINE_X } from '../engine/constants';
+import {
+  FIXED_DT_MS,
+  KILLCAM_DURATION_MS,
+  KILLCAM_POST_FRAMES,
+  KILLCAM_PRE_FRAMES,
+  KILLCAM_SPEED,
+  REPLAY_BUFFER_CAPACITY,
+  SCRAMBLE_DURATION_MS,
+  SIGHTLINE_X,
+} from '../engine/constants';
+import { createReplayBuffer, type ReplayBuffer } from '../engine/replayBuffer';
 import { advanceMatchRound, createMatchState, stepRound } from '../engine/simulation';
 import type {
   InputFrame,
@@ -7,8 +17,10 @@ import type {
   MatchState,
   PlayerId,
   PlayerMatchStats,
+  ReplayFrame,
   Role,
   RoundOutcome,
+  ShotOutcome,
 } from '../engine/types';
 import { renderArena } from '../render/canvasRenderer';
 import {
@@ -61,6 +73,15 @@ function createInitialTitleMatch(): MatchState {
   });
   match.phase = 'TITLE';
   return match;
+}
+
+function isShotOutcome(outcome: RoundOutcome | null): outcome is ShotOutcome {
+  return (
+    outcome === 'HIT' ||
+    outcome === 'BAITED_JIGGLE' ||
+    outcome === 'BAITED_DECOY' ||
+    outcome === 'WHIFF_EMPTY'
+  );
 }
 
 function getOutcomeCopy(
@@ -125,6 +146,9 @@ export default function GameView() {
 
   const matchRef = useRef<MatchState>(createInitialTitleMatch());
   const effectsRef = useRef<EffectsState>(createEffectsState());
+  const replayBufferRef = useRef<ReplayBuffer>(createReplayBuffer(REPLAY_BUFFER_CAPACITY));
+  const killcamSliceRef = useRef<ReplayFrame[]>([]);
+  const killcamElapsedRef = useRef<number>(0);
   const pendingInputRef = useRef<InputFrame>({
     jiggle: false,
     decoy: false,
@@ -145,6 +169,12 @@ export default function GameView() {
     pendingInputRef.current.fire = false;
   }, []);
 
+  const resetReplayState = useCallback(() => {
+    replayBufferRef.current.resetBuffer();
+    killcamSliceRef.current = [];
+    killcamElapsedRef.current = 0;
+  }, []);
+
   const startDuel = useCallback(() => {
     const fresh = createMatchState({
       mode: '2P_DUEL',
@@ -153,9 +183,10 @@ export default function GameView() {
     });
     matchRef.current = fresh;
     effectsRef.current = createEffectsState();
+    resetReplayState();
     clearPendingInput();
     syncUi();
-  }, [clearPendingInput, syncUi]);
+  }, [clearPendingInput, resetReplayState, syncUi]);
 
   const handleNextRound = useCallback(() => {
     const current = matchRef.current;
@@ -165,9 +196,10 @@ export default function GameView() {
     const next = advanceMatchRound(current);
     matchRef.current = next;
     effectsRef.current = createEffectsState();
+    resetReplayState();
     clearPendingInput();
     syncUi();
-  }, [clearPendingInput, syncUi]);
+  }, [clearPendingInput, resetReplayState, syncUi]);
 
   const handleRematch = useCallback(() => {
     startDuel();
@@ -255,6 +287,7 @@ export default function GameView() {
           e.preventDefault();
           matchRef.current.phase = 'ACTIVE';
           matchRef.current.phaseTimerMs = 0;
+          resetReplayState();
           syncUi();
         }
         return;
@@ -276,7 +309,7 @@ export default function GameView() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleNextRound, handleRematch, startDuel, syncUi]);
+  }, [handleNextRound, handleRematch, resetReplayState, startDuel, syncUi]);
 
   // Fixed-timestep rAF accumulator loop (zero per-frame React state updates)
   useEffect(() => {
@@ -298,6 +331,19 @@ export default function GameView() {
         match.phaseTimerMs = Math.max(0, match.phaseTimerMs - dt);
         if (match.phaseTimerMs <= 0) {
           match.phase = 'ACTIVE';
+          resetReplayState();
+          syncUi();
+        }
+      } else if (match.phase === 'KILLCAM') {
+        match.phaseTimerMs = Math.max(0, match.phaseTimerMs - dt);
+        killcamElapsedRef.current = Math.min(
+          KILLCAM_DURATION_MS,
+          killcamElapsedRef.current + dt,
+        );
+        if (match.phaseTimerMs <= 0) {
+          match.phase = 'ROUND_END';
+          match.phaseTimerMs = 0;
+          killcamSliceRef.current = [];
           syncUi();
         }
       }
@@ -321,12 +367,41 @@ export default function GameView() {
           const nextRound = stepRound(match.round, input, FIXED_DT_MS);
           match.round = nextRound;
 
+          const shotFired = nextRound.finished && isShotOutcome(nextRound.outcome);
+          replayBufferRef.current.pushFrame({
+            tick: nextRound.tick,
+            timeRemainingMs: nextRound.timeRemainingMs,
+            runnerX: nextRound.runnerX,
+            runnerAction: nextRound.runnerAction,
+            actionElapsedMs: nextRound.actionElapsedMs,
+            decoyActive: nextRound.decoyActive,
+            decoyX: nextRound.decoyX,
+            scrambleAlpha: Math.max(
+              0,
+              Math.min(1, nextRound.scrambleRemainingMs / SCRAMBLE_DURATION_MS),
+            ),
+            shotFired,
+            shotOutcome: shotFired ? (nextRound.outcome as ShotOutcome) : null,
+            missDistancePx: nextRound.missDistancePx,
+            reactionMs: nextRound.reactionMs,
+          });
+
           if (prevAmmo > 0 && nextRound.anchorAmmo === 0) {
             triggerShotEffects(effects, nextRound.outcome === 'HIT', SIGHTLINE_X);
           }
 
           if (nextRound.finished) {
-            match.phase = 'ROUND_END';
+            if (shotFired) {
+              killcamSliceRef.current = replayBufferRef.current.extractKillcamSlice(
+                KILLCAM_PRE_FRAMES,
+                KILLCAM_POST_FRAMES,
+              );
+              killcamElapsedRef.current = 0;
+              match.phase = 'KILLCAM';
+              match.phaseTimerMs = KILLCAM_DURATION_MS;
+            } else {
+              match.phase = 'ROUND_END';
+            }
             syncUi();
           }
         }
@@ -337,7 +412,42 @@ export default function GameView() {
         const ctx = canvas.getContext('2d');
         if (ctx) {
           const { width, height, dpr } = canvasSizeRef.current;
-          renderArena(ctx, width, height, dpr, match, effects, null, 0);
+          let killcamFrame: ReplayFrame | null = null;
+          let killcamProgress = 0;
+
+          if (match.phase === 'KILLCAM') {
+            const slice = killcamSliceRef.current;
+            const elapsed = killcamElapsedRef.current;
+            killcamProgress = Math.max(0, Math.min(1, elapsed / KILLCAM_DURATION_MS));
+
+            if (slice.length > 0) {
+              // Step at 0.15x speed across the first 950ms into the shot frame, then hold frozen shot frame
+              const playbackWindowMs = KILLCAM_DURATION_MS * 0.64;
+              const approachFrames = Math.max(
+                0,
+                Math.round((playbackWindowMs * KILLCAM_SPEED) / FIXED_DT_MS),
+              );
+              const lastIdx = slice.length - 1;
+              const startIdx = Math.max(0, lastIdx - Math.min(lastIdx, approachFrames));
+              const t = Math.max(0, Math.min(1, elapsed / playbackWindowMs));
+              const frameIndex = Math.min(
+                lastIdx,
+                startIdx + Math.floor(t * (lastIdx - startIdx)),
+              );
+              killcamFrame = slice[frameIndex];
+            }
+          }
+
+          renderArena(
+            ctx,
+            width,
+            height,
+            dpr,
+            match,
+            effects,
+            killcamFrame,
+            killcamProgress,
+          );
         }
       }
 
@@ -346,7 +456,7 @@ export default function GameView() {
 
     rafId = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(rafId);
-  }, [syncUi]);
+  }, [resetReplayState, syncUi]);
 
   const anchorPlayer: PlayerId = ui.p1Role === 'ANCHOR' ? 'P1' : 'P2';
   const runnerPlayer: PlayerId = ui.p1Role === 'RUNNER' ? 'P1' : 'P2';

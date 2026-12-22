@@ -7,7 +7,7 @@ import {
   SCRAMBLE_DURATION_MS,
   SIGHTLINE_X,
 } from '../engine/constants';
-import type { MatchState, ReplayFrame, RunnerAction } from '../engine/types';
+import type { MatchState, ReplayFrame, RunnerAction, ShotOutcome } from '../engine/types';
 import type { EffectsState } from './effects';
 
 const BG_NAVY = '#070B14';
@@ -740,63 +740,134 @@ function drawHud(
   ctx.restore();
 }
 
+function isShotOutcomeValue(outcome: string | null): outcome is ShotOutcome {
+  return (
+    outcome === 'HIT' ||
+    outcome === 'BAITED_JIGGLE' ||
+    outcome === 'BAITED_DECOY' ||
+    outcome === 'WHIFF_EMPTY'
+  );
+}
+
 function drawKillcamOverlay(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
+  floorY: number,
+  ceilingY: number,
+  match: MatchState,
   frame: ReplayFrame,
   progress: number,
 ): void {
   ctx.save();
 
-  // Subtle horizontal scanlines
-  ctx.fillStyle = 'rgba(0, 174, 239, 0.045)';
-  for (let y = 0; y < height; y += 6) {
-    ctx.fillRect(0, y, width, 2);
+  // Sleek cinematic horizontal scanlines
+  ctx.fillStyle = 'rgba(0, 174, 239, 0.05)';
+  for (let y = 0; y < height; y += 5) {
+    ctx.fillRect(0, y, width, 1.5);
   }
 
-  // SLOW-MO REPLAY badge
-  const badgeW = 210;
+  // Dark vignette border around viewport
+  ctx.strokeStyle = 'rgba(255, 51, 102, 0.32)';
+  ctx.lineWidth = 8;
+  ctx.strokeRect(4, 4, width - 8, height - 8);
+
+  const compact = width < 820;
+  const badgeW = compact ? 228 : 264;
   const badgeH = 34;
-  const bx = width * 0.5 - badgeW * 0.5;
-  const by = 108;
-  drawRoundedRect(ctx, bx, by, badgeW, badgeH, 6);
-  ctx.fillStyle = 'rgba(255, 51, 102, 0.18)';
+  const bx = compact ? 22 : 34;
+  const by = compact ? 92 : 104;
+
+  // Glowing SLOW-MO REPLAY corner badge + 0.15x speed tag
+  drawRoundedRect(ctx, bx, by, badgeW, badgeH, 7);
+  ctx.fillStyle = 'rgba(10, 17, 32, 0.92)';
   ctx.fill();
   ctx.strokeStyle = OVERHEAT_CRIMSON;
-  ctx.lineWidth = 1.5;
+  ctx.lineWidth = 1.75;
   ctx.stroke();
 
-  ctx.font = '800 13px ui-monospace, SFMono-Regular, Menlo, monospace';
-  ctx.textAlign = 'center';
+  // Live replay dot
+  ctx.fillStyle = OVERHEAT_CRIMSON;
+  ctx.beginPath();
+  ctx.arc(bx + 16, by + badgeH * 0.5, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.font = '800 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#FFFFFF';
-  ctx.fillText(`SLOW-MO REPLAY · ${Math.round(clamp01(progress) * 100)}%`, width * 0.5, by + badgeH * 0.5);
+  ctx.fillText('SLOW-MO REPLAY', bx + 28, by + badgeH * 0.5);
 
-  if (frame.shotFired && frame.shotOutcome) {
-    // Frozen Rail-Beam line
+  // Speed tag pill (0.15x)
+  const speedW = 48;
+  const speedX = bx + badgeW - speedW - 6;
+  drawRoundedRect(ctx, speedX, by + 6, speedW, badgeH - 12, 4);
+  ctx.fillStyle = 'rgba(255, 51, 102, 0.22)';
+  ctx.fill();
+  ctx.font = '800 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#FDA4AF';
+  ctx.fillText('0.15x', speedX + speedW * 0.5, by + badgeH * 0.5);
+
+  const showShotBanner = frame.shotFired || progress >= 0.55;
+  const activeOutcome: ShotOutcome | null =
+    frame.shotOutcome ?? (isShotOutcomeValue(match.round.outcome) ? match.round.outcome : null);
+
+  if (showShotBanner && activeOutcome) {
     const sightX = SIGHTLINE_X * width;
-    ctx.strokeStyle = frame.shotOutcome === 'HIT' ? HIT_CYAN : OVERHEAT_CRIMSON;
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(sightX, 0);
-    ctx.lineTo(sightX, height);
-    ctx.stroke();
+    const isHit = activeOutcome === 'HIT';
+    const beamColor = isHit ? HIT_CYAN : OVERHEAT_CRIMSON;
+
+    // Frozen Rail-Beam line at SIGHTLINE_X
+    ctx.save();
+    ctx.shadowColor = beamColor;
+    ctx.shadowBlur = 24;
+    ctx.fillStyle = isHit ? 'rgba(0, 240, 255, 0.34)' : 'rgba(255, 51, 102, 0.34)';
+    ctx.fillRect(sightX - 10, ceilingY - 8, 20, floorY - ceilingY + 16);
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(sightX - 2.5, ceilingY - 8, 5, floorY - ceilingY + 16);
+    ctx.restore();
+
+    const reactionMs = frame.reactionMs ?? match.round.reactionMs ?? 0;
+    const missDistancePx =
+      frame.missDistancePx > 0 ? frame.missDistancePx : match.round.missDistancePx;
 
     let callout = 'FLINCHED!';
-    if (frame.shotOutcome === 'HIT') {
-      callout = `ICE COLD — ${frame.reactionMs ?? 0}ms`;
-    } else if (frame.shotOutcome === 'BAITED_JIGGLE') {
-      callout = `BAITED! MISSED BY ${frame.missDistancePx}px`;
-    } else if (frame.shotOutcome === 'BAITED_DECOY') {
+    let calloutColor = OVERHEAT_CRIMSON;
+    if (activeOutcome === 'HIT') {
+      callout = `ICE COLD \u2014 ${reactionMs}ms`;
+      calloutColor = HIT_CYAN;
+    } else if (activeOutcome === 'BAITED_JIGGLE') {
+      callout = `BAITED! MISSED BY ${missDistancePx}px`;
+      calloutColor = BAIT_AMBER;
+    } else if (activeOutcome === 'BAITED_DECOY') {
       callout = 'HOLO BAITED!';
+      calloutColor = BAIT_AMBER;
     }
 
-    ctx.font = '900 32px ui-sans-serif, system-ui, sans-serif';
-    ctx.fillStyle = frame.shotOutcome === 'HIT' ? HIT_CYAN : BAIT_AMBER;
-    ctx.shadowColor = '#000000';
-    ctx.shadowBlur = 12;
-    ctx.fillText(callout, width * 0.5, height * 0.25);
+    // Bold 3-meter-readable callout banner
+    const bannerFontSize = compact ? 22 : 34;
+    ctx.font = `900 ${bannerFontSize}px ui-sans-serif, system-ui, sans-serif`;
+    const textMetrics = ctx.measureText(callout);
+    const bannerW = Math.min(width - 48, Math.max(300, textMetrics.width + 64));
+    const bannerH = compact ? 52 : 66;
+    const bannerX = width * 0.5 - bannerW * 0.5;
+    const bannerY = height * 0.23;
+
+    drawRoundedRect(ctx, bannerX, bannerY, bannerW, bannerH, 12);
+    ctx.fillStyle = 'rgba(7, 11, 20, 0.9)';
+    ctx.fill();
+    ctx.strokeStyle = calloutColor;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = calloutColor;
+    ctx.shadowColor = calloutColor;
+    ctx.shadowBlur = 14;
+    ctx.fillText(callout, width * 0.5, bannerY + bannerH * 0.5);
   }
 
   ctx.restore();
@@ -853,7 +924,9 @@ export function renderArena(
   }
 
   drawRunnerSilhouette(ctx, width, floorY, ceilingY, runnerX, runnerAction);
-  drawShotEffects(ctx, width, height, floorY, ceilingY, effects);
+  if (!killcamFrame || killcamFrame.shotFired || killcamProgress >= 0.55) {
+    drawShotEffects(ctx, width, height, floorY, ceilingY, effects);
+  }
   drawScopeVignette(ctx, width, height, anchorAmmo);
 
   drawHud(
@@ -868,7 +941,16 @@ export function renderArena(
   );
 
   if (killcamFrame) {
-    drawKillcamOverlay(ctx, width, height, killcamFrame, killcamProgress);
+    drawKillcamOverlay(
+      ctx,
+      width,
+      height,
+      floorY,
+      ceilingY,
+      match,
+      killcamFrame,
+      killcamProgress,
+    );
   }
 
   ctx.restore();

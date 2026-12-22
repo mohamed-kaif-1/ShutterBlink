@@ -11,7 +11,10 @@ import {
   JIGGLE_PEAK_X,
   JIGGLE_SHOULDER_HALF_WIDTH,
   JIGGLE_TOTAL_MS,
+  KILLCAM_POST_FRAMES,
+  KILLCAM_PRE_FRAMES,
   MATCH_POINT_DURATION_MS,
+  REPLAY_BUFFER_CAPACITY,
   ROUND_DURATION_MS,
   RUNNER_CORE_HALF_WIDTH,
   SCRAMBLE_DURATION_MS,
@@ -19,11 +22,33 @@ import {
   SWING_DURATION_MS,
 } from '../src/engine/constants';
 import { createPrng, randomRange } from '../src/engine/prng';
+import { createReplayBuffer } from '../src/engine/replayBuffer';
 import { createRoundState, EMPTY_INPUT, stepRound } from '../src/engine/simulation';
-import type { InputFrame, RoundState } from '../src/engine/types';
+import type { InputFrame, ReplayFrame, RoundState } from '../src/engine/types';
 
 function makeInput(overrides: Partial<InputFrame> = {}): InputFrame {
   return { ...EMPTY_INPUT, ...overrides };
+}
+
+function makeReplayFrame(
+  tick: number,
+  overrides: Partial<ReplayFrame> = {},
+): ReplayFrame {
+  return {
+    tick,
+    timeRemainingMs: Math.max(0, ROUND_DURATION_MS - tick * FIXED_DT_MS),
+    runnerX: GAP_START_X,
+    runnerAction: 'IDLE',
+    actionElapsedMs: 0,
+    decoyActive: false,
+    decoyX: GAP_START_X,
+    scrambleAlpha: 0,
+    shotFired: false,
+    shotOutcome: null,
+    missDistancePx: 0,
+    reactionMs: null,
+    ...overrides,
+  };
 }
 
 function advanceTicks(
@@ -444,5 +469,116 @@ describe('Pure engine boundary (no DOM/browser references)', () => {
         expect(source, `${file} must not match ${pattern}`).not.toMatch(pattern);
       }
     }
+  });
+});
+
+describe('ReplayBuffer (90-frame circular killcam buffer)', () => {
+  it('fills up to REPLAY_BUFFER_CAPACITY (90) and caps getCount() at 90 when 130 frames are pushed', () => {
+    const buffer = createReplayBuffer();
+    expect(buffer.getCount()).toBe(0);
+
+    for (let tick = 0; tick < REPLAY_BUFFER_CAPACITY; tick += 1) {
+      buffer.pushFrame(makeReplayFrame(tick));
+    }
+    expect(buffer.getCount()).toBe(REPLAY_BUFFER_CAPACITY);
+
+    for (let tick = REPLAY_BUFFER_CAPACITY; tick < 130; tick += 1) {
+      buffer.pushFrame(makeReplayFrame(tick));
+    }
+    expect(buffer.getCount()).toBe(REPLAY_BUFFER_CAPACITY);
+  });
+
+  it('preserves frames 40..129 in strict chronological order after circular wrap-around', () => {
+    const buffer = createReplayBuffer(REPLAY_BUFFER_CAPACITY);
+    for (let tick = 0; tick < 130; tick += 1) {
+      buffer.pushFrame(makeReplayFrame(tick));
+    }
+
+    const frames = buffer.getAllFrames();
+    expect(frames).toHaveLength(REPLAY_BUFFER_CAPACITY);
+    expect(frames.map((f) => f.tick)).toEqual(
+      Array.from({ length: REPLAY_BUFFER_CAPACITY }, (_, idx) => 40 + idx),
+    );
+  });
+
+  it('returns [] from extractKillcamSlice on an empty buffer', () => {
+    const buffer = createReplayBuffer();
+    expect(buffer.extractKillcamSlice(KILLCAM_PRE_FRAMES, KILLCAM_POST_FRAMES)).toEqual([]);
+  });
+
+  it('clamps postFrames cleanly to 0 when shotFired is the latest frame without undefined or duplicate entries', () => {
+    const buffer = createReplayBuffer();
+    for (let tick = 0; tick < 50; tick += 1) {
+      buffer.pushFrame(
+        makeReplayFrame(tick, tick === 49 ? { shotFired: true, shotOutcome: 'HIT' } : {}),
+      );
+    }
+
+    const slice = buffer.extractKillcamSlice(KILLCAM_PRE_FRAMES, KILLCAM_POST_FRAMES);
+    expect(slice).toHaveLength(KILLCAM_PRE_FRAMES + 1);
+    expect(slice.every((f) => f !== undefined)).toBe(true);
+    expect(slice.map((f) => f.tick)).toEqual(
+      Array.from({ length: KILLCAM_PRE_FRAMES + 1 }, (_, idx) => 13 + idx),
+    );
+    expect(new Set(slice.map((f) => f.tick)).size).toBe(slice.length);
+    expect(slice[slice.length - 1].shotFired).toBe(true);
+  });
+
+  it('clamps preFrames cleanly to [0..shotIndex] when shot occurs early (tick 5)', () => {
+    const buffer = createReplayBuffer();
+    for (let tick = 0; tick <= 5; tick += 1) {
+      buffer.pushFrame(
+        makeReplayFrame(tick, tick === 5 ? { shotFired: true, shotOutcome: 'BAITED_JIGGLE' } : {}),
+      );
+    }
+
+    const slice = buffer.extractKillcamSlice(KILLCAM_PRE_FRAMES, KILLCAM_POST_FRAMES);
+    expect(slice.map((f) => f.tick)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(slice[slice.length - 1].shotFired).toBe(true);
+  });
+
+  it('extracts exact [shotIndex - preFrames, shotIndex + postFrames] chronological slice across wrap-around boundary', () => {
+    const buffer = createReplayBuffer(REPLAY_BUFFER_CAPACITY);
+    const shotTick = 92; // Wraps past capacity 90; pre-frames span before & after wrap
+    for (let tick = 0; tick < 120; tick += 1) {
+      buffer.pushFrame(
+        makeReplayFrame(tick, tick === shotTick ? { shotFired: true, shotOutcome: 'HIT' } : {}),
+      );
+    }
+
+    const slice = buffer.extractKillcamSlice(KILLCAM_PRE_FRAMES, KILLCAM_POST_FRAMES);
+    const expectedStart = shotTick - KILLCAM_PRE_FRAMES; // 56
+    const expectedEnd = shotTick + KILLCAM_POST_FRAMES; // 110
+    expect(slice).toHaveLength(KILLCAM_PRE_FRAMES + 1 + KILLCAM_POST_FRAMES);
+    expect(slice.map((f) => f.tick)).toEqual(
+      Array.from({ length: expectedEnd - expectedStart + 1 }, (_, idx) => expectedStart + idx),
+    );
+    expect(slice[KILLCAM_PRE_FRAMES].tick).toBe(shotTick);
+    expect(slice[KILLCAM_PRE_FRAMES].shotFired).toBe(true);
+  });
+
+  it('falls back cleanly to the latest frame when no frame has shotFired === true', () => {
+    const buffer = createReplayBuffer();
+    for (let tick = 0; tick < 50; tick += 1) {
+      buffer.pushFrame(makeReplayFrame(tick));
+    }
+
+    const slice = buffer.extractKillcamSlice(KILLCAM_PRE_FRAMES, KILLCAM_POST_FRAMES);
+    expect(slice).toHaveLength(KILLCAM_PRE_FRAMES + 1);
+    expect(slice[0].tick).toBe(13);
+    expect(slice[slice.length - 1].tick).toBe(49);
+  });
+
+  it('clears count back to 0 and returns [] from extractKillcamSlice after resetBuffer()', () => {
+    const buffer = createReplayBuffer();
+    for (let tick = 0; tick < 25; tick += 1) {
+      buffer.pushFrame(makeReplayFrame(tick, tick === 20 ? { shotFired: true } : {}));
+    }
+    expect(buffer.getCount()).toBe(25);
+
+    buffer.resetBuffer();
+    expect(buffer.getCount()).toBe(0);
+    expect(buffer.getAllFrames()).toEqual([]);
+    expect(buffer.extractKillcamSlice()).toEqual([]);
   });
 });
